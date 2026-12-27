@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.8](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.7...v0.0.8) (2026-12-27)
+
+
+### Features
+
+* auto WARP rotation with all limited chats resuming, plus scheduled tasks ([4097d7a](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/4097d7a2fb19dc23ddfe7748e0c08821cb529ae2))
+
 ## [0.0.7](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.6...v0.0.7) (2026-12-27)
 
 
