@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.13](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.12...v0.0.13) (2026-12-27)
+
+
+### Features
+
+* **egress:** keep the verified WARP exit across app restarts ([34845b2](https://github.com/lippeziny/cl0udly-mobile/commit/34845b2a354914a720331b639524e347a1c5f642))
+* **egress:** keep the verified WARP exit across app restarts ([f3fb2bf](https://github.com/lippeziny/cl0udly-mobile/commit/f3fb2bf0f90bf6f733a411473c9581e97b3f1d23))
+
 ## [0.0.12](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.11...v0.0.12) (2026-12-27)
 
 
