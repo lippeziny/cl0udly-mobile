@@ -80,23 +80,7 @@ jobs:
           tag_name: v${{ steps.stage.outputs.slug }}
           name: cl0udly mobile v${{ steps.stage.outputs.version }}
           prerelease: true
-          make_latest: false
-          files: dist/*.apk
-          fail_on_unmatched_files: true
-          body: |
-            APK Android do cl0udly mobile (base v0.0.5 beta-1 do upstream) + funções do fork:
-            - rotação de IP (WARP/proxy/Tor) para modelos grátis (Settings → New IP)
-            - agente Jailbreak (ANON) do Mobile TK
-            - correções: agente alterna entre todos (Jailbreak incluído), servidor não reinicia enquanto espera o modelo
-            Versão: `${{ steps.stage.outputs.version }}` · Commit: `${{ github.sha }}` · Build: `#${{ github.run_number }}`
-
-      - name: Publish APK to rolling Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: apk-latest
-          name: apk-latest
-          prerelease: true
-          make_latest: false
+          make_latest: true
           files: dist/*.apk
           fail_on_unmatched_files: true
           body: |
