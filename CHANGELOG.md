@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.12](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.11...v0.0.12) (2026-12-27)
+
+
+### Bug Fixes
+
+* **egress:** dedicated engine ports and real IP swap ([18b2812](https://github.com/lippeziny/cl0udly-mobile/commit/18b2812a95d48588041fa987492563f51ce233e7))
+* **egress:** use dedicated engine ports, accept same-/64 IP changes, stop server on manual swap ([a53caa8](https://github.com/lippeziny/cl0udly-mobile/commit/a53caa88b6bd7030e48260d1078d04cfe4b131a8))
+
 ## [0.0.11](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.10...v0.0.11) (2026-12-27)
 
 
