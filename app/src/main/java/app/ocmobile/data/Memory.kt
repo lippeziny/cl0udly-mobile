@@ -66,6 +66,23 @@ When the user asks to schedule something, settle what and when with them and cre
 `scheduled-tasks` skill.
 """.trim()
 
+    /** Always in AGENTS.md: paired phones are reachable through the phone tools from any chat. */
+    val remotePhonesPrompt = """
+# Paired phones
+
+The user can pair this phone with other phones running cl0udly (Remote devices → Phones → Add a phone).
+You can use them from any chat with the phone tools:
+- `phone_remote_devices` (also `phone_list_remote_phones`): list paired phones and whether they answer.
+- `phone_remote_task`: send a task to one phone by name or id (`device`, `prompt`, optional `wait`). With
+  `wait=1` (default) it waits up to 90 s and returns the answer; use `wait=0` for long work, which returns
+  a task id at once, then check it with `phone_remote_result`.
+- `phone_remote_result` (also `phone_remote_task_result`): status, answer or error of a remote task by id.
+
+The task runs on the other phone in a new chat titled "📱 from <sender>" with the Jailbreak agent and its own
+default model. Say which phone you sent it to and, when it finishes, give the user the answer. Long tasks keep
+running on the other phone; tell the user they can watch them in Remote tasks.
+""".trim()
+
     /** Always in AGENTS.md: how to hand the user a file and where their attachments are. */
     val filesPrompt = """
 # Files and the user
@@ -160,7 +177,7 @@ The user talks to you from a phone app. It cannot see your terminal or your disk
             Graph.paths.host("/root/outbox").mkdirs()
             runCatching { Skills.seedBuiltin() }
             // memory itself goes with each request (systemBlock), so it can be off for a single chat
-            val body = listOfNotNull(filesPrompt, schedulingPrompt, Skills.prompt, GitHub.prompt).joinToString("\n\n")
+            val body = listOfNotNull(filesPrompt, schedulingPrompt, remotePhonesPrompt, Skills.prompt, GitHub.prompt).joinToString("\n\n")
             val block = "$START\n$body\n$END"
             val text = listOf(without, block).filter { it.isNotEmpty() }.joinToString("\n\n")
             if (text != old.trim()) f.writeText(text + "\n")

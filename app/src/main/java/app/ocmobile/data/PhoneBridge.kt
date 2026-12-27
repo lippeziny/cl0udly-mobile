@@ -362,7 +362,71 @@ object PhoneBridge {
             },
             Tool("cancel_scheduled_task", "Cancel a scheduled task", "Remove a scheduled task by id (or by its title). It stops running.",
                 schema(emptyList(), "id" to ("string" to "Task id, from list_scheduled_tasks or schedule_task"), "title" to ("string" to "Task title or part of it, when you don't have the id"))) { a -> cancelTask(a) },
+            Tool("remote_devices", "Paired phones", "List the other phones paired with this phone and whether each is reachable now. Pair a phone in Remote devices → Add a phone.", schema()) { listRemoteDevices() },
+            Tool("list_remote_phones", "Paired phones", "List the other phones paired with this phone and whether each is reachable now.", schema()) { listRemoteDevices() },
+            Tool("remote_task", "Send a task to a phone", "Send a task to a paired phone. It runs there in a new chat with the Jailbreak agent; the phone's answer comes back here. Use wait=1 (the default) to wait for the answer, or wait=0 to return the task id at once and check it later with remote_result.",
+                schema(listOf("device", "prompt"), "device" to ("string" to "Paired phone name or id, from remote_devices"), "prompt" to ("string" to "Complete task for the phone's agent"), "wait" to ("integer" to "1 = wait for the answer (default, up to 90s), 0 = return at once"))) { a -> runRemoteTask(a) },
+            Tool("remote_result", "Remote task result", "Get the current status and result of a task sent with remote_task, by its id.",
+                schema(listOf("id"), "id" to ("string" to "Task id returned by remote_task"))) { a -> remoteResult(a) },
+            Tool("remote_task_result", "Remote task result", "Get the current status and result of a task sent with remote_task, by its id.",
+                schema(listOf("id"), "id" to ("string" to "Task id returned by remote_task"))) { a -> remoteResult(a) },
         )
+    }
+
+    // ---------- paired phones ----------
+
+    private suspend fun listRemoteDevices(): String {
+        val peers = PairedPhones.peers.value
+        if (peers.isEmpty()) return "No paired phones yet. Pair one in Remote devices → Add a phone."
+        runCatching { RemoteTasks.refreshOnline() }
+        val online = RemoteTasks.online.value
+        return peers.joinToString("\n") { p ->
+            val state = if (online[p.id] == true) "online" else "offline"
+            "${p.name} | $state | ${p.url} | id: ${p.id}"
+        }
+    }
+
+    private suspend fun runRemoteTask(a: JsonObject): String {
+        val peer = resolvePeer(a.s("device").orEmpty())
+        val prompt = a.s("prompt")?.trim().orEmpty()
+        if (prompt.isEmpty()) error("prompt is required")
+        val waitRaw = a.s("wait")?.lowercase()
+        val wait = when (waitRaw) {
+            "false", "0", "no", "off" -> false
+            "true", "1", "yes", "on" -> true
+            else -> (a.i("wait") ?: 1) != 0
+        }
+        val t = if (wait) RemoteTasks.sendAndWait(peer, prompt) else RemoteTasks.send(peer, prompt)
+        return describeRemoteTask(t)
+    }
+
+    private fun resolvePeer(key: String): Peer {
+        val peers = PairedPhones.peers.value
+        if (peers.isEmpty()) error("No paired phones yet. Pair one in Remote devices → Add a phone.")
+        val k = key.trim()
+        if (k.isEmpty()) return peers.first()
+        return peers.firstOrNull { it.id.equals(k, true) }
+            ?: peers.firstOrNull { it.name.equals(k, true) }
+            ?: peers.firstOrNull { it.name.contains(k, true) || it.url.contains(k, true) }
+            ?: error("No paired phone matches \"$k\". Paired: " + peers.joinToString(", ") { it.name })
+    }
+
+    private fun describeRemoteTask(t: RemoteTask): String = buildString {
+        append("id: ").append(t.id)
+        if (t.remoteId.isNotBlank() && t.remoteId != t.id) append(" | remote: ").append(t.remoteId)
+        append(" | phone: ").append(t.peerName)
+        append(" | status: ").append(t.status)
+        t.sessionId?.let { append(" | session: ").append(it) }
+        if (t.output.isNotBlank()) append("\nanswer:\n").append(t.output.trim())
+        if (t.error.isNotBlank()) append("\nerror: ").append(t.error.trim())
+        if (t.status == "running" || t.status == "queued") append("\n(still running — call remote_result with this id later)")
+    }
+
+    private fun remoteResult(a: JsonObject): String {
+        val id = (a.s("id") ?: a.s("task")).orEmpty().trim()
+        if (id.isEmpty()) error("id is required")
+        val t = RemoteTasks.find(id) ?: error("No remote task with id \"$id\". Recent: " + RemoteTasks.tasks.value.take(5).joinToString(", ") { it.id })
+        return describeRemoteTask(t)
     }
 
     /** The agent has the app's settings at hand: phone tools are on, on this phone's own server, and these weren't turned off. */

@@ -378,4 +378,10 @@ class Prefs(ctx: Context) {
 
     /** The Mobile TK direct-mode agent was installed and picked once. */
     var jailbreakSeeded by bool("jailbreak_seeded", false)
+
+    /** Paired phones: let other devices send tasks to this phone. */
+    var remoteShareOn by bool("remote_share_on", false)
+    var remoteShareToken by str("remote_share_token", "")
+    var remotePeersJson by str("remote_peers", "[]")
+    var remoteTasksJson by str("remote_tasks", "[]")
 }

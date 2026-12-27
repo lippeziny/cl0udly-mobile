@@ -49,9 +49,13 @@ internal fun merge(base: JsonObject, patch: JsonObject): JsonObject = JsonObject
 })
 
 /** REST API client for the local `opencode serve` (OpenCode 1.x). */
-class OpenCodeApi(private val prefs: Prefs) {
-    val baseUrl get() = Graph.devices.active()?.url ?: "http://127.0.0.1:${prefs.serverPort}"
-    private val password get() = Graph.devices.active()?.password ?: prefs.serverPassword
+class OpenCodeApi(
+    private val prefs: Prefs,
+    private val fixedBaseUrl: String? = null,
+    private val fixedPassword: String? = null,
+) {
+    val baseUrl get() = fixedBaseUrl ?: Graph.devices.active()?.url ?: "http://127.0.0.1:${prefs.serverPort}"
+    private val password get() = fixedPassword ?: Graph.devices.active()?.password ?: prefs.serverPassword
     private val jsonType = "application/json".toMediaType()
 
     val http: OkHttpClient = OkHttpClient.Builder()
@@ -276,7 +280,7 @@ class OpenCodeApi(private val prefs: Prefs) {
         // the server answers "taken" and only then loads what the message needs; when that fails nobody hears of it.
         // So the folder is loaded first, and no reload of the settings gets between the two.
         reload.withLock {
-            if (!Graph.devices.isRemote) connectedProviders(directory)
+            if (fixedBaseUrl != null || !Graph.devices.isRemote) connectedProviders(directory)
             lastPrompt = System.currentTimeMillis()
             call("POST", "/session/$id/prompt_async", dir(directory), body)
         }

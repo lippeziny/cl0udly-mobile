@@ -100,6 +100,7 @@ import app.ocmobile.ui.screens.ProfileScreen
 import app.ocmobile.ui.screens.ProjectsScreen
 import app.ocmobile.ui.screens.ProvidersScreen
 import app.ocmobile.ui.screens.RecentsScreen
+import app.ocmobile.ui.screens.RemoteTasksScreen
 import app.ocmobile.ui.screens.ServerScreen
 import app.ocmobile.ui.screens.SettingsScreen
 import app.ocmobile.ui.screens.SetupScreen
@@ -544,6 +545,7 @@ private fun Shell(rt: RuntimeState) {
     }
     }
     ConnectPrompt(nav)
+    PairPrompt(nav)
     app.ocmobile.ui.components.HelperHost()
     app.ocmobile.ui.components.FileViewerHost()
 }
@@ -610,6 +612,7 @@ private fun RouteContent(r: Route, nav: Nav, open: () -> Unit) {
         Route.Storage -> app.ocmobile.ui.screens.StorageScreen(nav)
         Route.Terminal -> app.ocmobile.ui.screens.TerminalScreen(nav)
         Route.Egress -> EgressScreen(nav)
+        Route.RemoteTasks -> RemoteTasksScreen(nav)
         is Route.Files -> app.ocmobile.ui.screens.FilesScreen(r.path, nav)
         Route.Appearance -> AppearanceScreen(nav)
         Route.SideMenu -> app.ocmobile.ui.screens.SideMenuScreen(nav)
@@ -656,6 +659,41 @@ private fun ConnectPrompt(nav: Nav) {
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Txt("OpenCode on it will work from this phone: chats, code and files.", size = 15.sp, color = c.textDim, lineHeight = 21.sp)
+            Txt(o.url, size = 13.sp, family = Oc.mono, color = c.textDim)
+            error?.let { Txt(it, size = 14.sp, color = c.danger) }
+        }
+    }
+}
+
+/** A paired-phone QR code or link: confirm, then save the phone in the Phones list. */
+@Composable
+private fun PairPrompt(nav: Nav) {
+    val c = Oc.c
+    val o = app.ocmobile.data.PairLink.pending ?: return
+    val scope = rememberCoroutineScope()
+    var busy by remember(o) { mutableStateOf(false) }
+    var error by remember(o) { mutableStateOf<String?>(null) }
+    app.ocmobile.ui.components.OcDialog(
+        "Pair with ${o.name}?",
+        onDismiss = { if (!busy) app.ocmobile.data.PairLink.cancel() },
+        confirmText = if (busy) "Pairing…" else "Pair",
+        onConfirm = {
+            if (busy) return@OcDialog
+            busy = true; error = null
+            scope.launch {
+                try {
+                    val p = app.ocmobile.data.PairLink.accept(o)
+                    app.ocmobile.data.PairLink.cancel()
+                    Graph.chats.toasts.tryEmit("Paired with ${p.name}")
+                    if (nav.current != Route.Code) nav.root(Route.Code)
+                } catch (e: Exception) {
+                    error = e.message?.takeIf { it.isNotBlank() } ?: "Can't reach that phone"
+                } finally { busy = false }
+            }
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Txt("You will be able to send tasks to this phone from here. It runs them with its own agent and sends the answer back.", size = 15.sp, color = c.textDim, lineHeight = 21.sp)
             Txt(o.url, size = 13.sp, family = Oc.mono, color = c.textDim)
             error?.let { Txt(it, size = 14.sp, color = c.danger) }
         }

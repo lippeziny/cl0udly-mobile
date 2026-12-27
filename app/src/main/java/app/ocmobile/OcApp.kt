@@ -14,6 +14,9 @@ import app.ocmobile.data.Jailbreak
 import app.ocmobile.data.Catalog
 import app.ocmobile.data.LiveNotify
 import app.ocmobile.data.PhoneBridge
+import app.ocmobile.data.PairedPhones
+import app.ocmobile.data.RemoteShare
+import app.ocmobile.data.RemoteTasks
 import app.ocmobile.data.Widgets
 import app.ocmobile.data.Devices
 import app.ocmobile.data.ChatHub
@@ -101,11 +104,19 @@ object Graph {
         ocUpdater = OcUpdater(runtime, scope).also { it.start() }
         Sync.start(a)
         Scheduler.load(a)
+        PairedPhones.load()
+        RemoteTasks.load()
         PhoneBridge.start()
+        RemoteShare.init()
         scope.launch(Dispatchers.IO) { Widgets.load() }
         LiveNotify.start()
         // the server is up: connect the "phone" MCP to it (the config entry changes only when needed)
-        scope.launch { runtime.state.collect { if (it is app.ocmobile.runtime.RuntimeState.Running) PhoneBridge.register() } }
+        scope.launch {
+            runtime.state.collect {
+                if (it is app.ocmobile.runtime.RuntimeState.Running) PhoneBridge.register()
+                RemoteShare.reconcile()
+            }
+        }
         Memory.sync()
         if (paths.rootfsReady) {
             Brain.install()

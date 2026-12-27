@@ -51,6 +51,8 @@ sealed interface Route {
     data object Terminal : Route
     /** Exit-IP rotation: WARP, free proxy list or Tor, and when to swap automatically. */
     data object Egress : Route
+    /** Tasks sent to paired phones and their results. */
+    data object RemoteTasks : Route
     /** The local Ubuntu's files, from [path] (a path inside Ubuntu). */
     data class Files(val path: String) : Route
     data class Preview(val url: String, val sessionId: String?) : Route
@@ -133,6 +135,7 @@ object NavMemory {
         Route.Storage,
         Route.Terminal,
         Route.Egress,
+        Route.RemoteTasks,
         ).associateBy { it.toString() }
     }
 

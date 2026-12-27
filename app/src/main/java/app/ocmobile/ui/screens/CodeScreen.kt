@@ -5,6 +5,8 @@ import app.ocmobile.ui.theme.Mo
 
 import app.ocmobile.ui.theme.kimiLike
 import app.ocmobile.ui.theme.screenBackdrop
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,18 +43,32 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.ocmobile.Graph
 import app.ocmobile.api.Session
 import app.ocmobile.data.Device
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import app.ocmobile.data.Peer
+import app.ocmobile.data.PairedPhones
+import app.ocmobile.data.PairLink
+import app.ocmobile.data.RemoteShare
+import app.ocmobile.data.RemoteTask
+import app.ocmobile.data.RemoteTasks
 import app.ocmobile.ui.Nav
 import app.ocmobile.ui.Route
 import app.ocmobile.ui.components.Ico
 import app.ocmobile.ui.components.IconBtn
 import app.ocmobile.ui.components.OcSheet
 import app.ocmobile.ui.components.OcTextField
+import app.ocmobile.ui.components.OcSwitch
+import app.ocmobile.ui.components.SettingsGroup
+import app.ocmobile.ui.components.SettingsRow
+import app.ocmobile.ui.components.sheetCard
 import app.ocmobile.ui.components.Pill
 import app.ocmobile.ui.components.SmallButton
 import app.ocmobile.ui.components.Spinner
@@ -61,6 +77,7 @@ import app.ocmobile.ui.components.Txt
 import app.ocmobile.ui.components.tap
 import app.ocmobile.ui.theme.Ic
 import app.ocmobile.ui.theme.Oc
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** The Code tab like in Claude: devices (Remote control) and a list of sessions as cards. */
@@ -79,6 +96,14 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
     var addDevice by remember { mutableStateOf(false) }
     var deviceMenu by remember { mutableStateOf<Device?>(null) }
     var connecting by remember { mutableStateOf<String?>(null) }
+    val peers by PairedPhones.peers.collectAsState()
+    val share by RemoteShare.state.collectAsState()
+    val rtasks by RemoteTasks.tasks.collectAsState()
+    val online by RemoteTasks.online.collectAsState()
+    var addPhone by remember { mutableStateOf(false) }
+    var shareSheet by remember { mutableStateOf(false) }
+    var sendPeer by remember { mutableStateOf<Peer?>(null) }
+    var peerMenu by remember { mutableStateOf<Peer?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     // Switch only to a device that answers: otherwise the screen would claim the laptop is connected.
     fun switchTo(d: Device) {
@@ -94,6 +119,7 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
     val remote = Graph.devices.active()
 
     LaunchedEffect(activeId) { Graph.chats.refreshSessions() }
+    LaunchedEffect(peers.map { it.id }) { while (true) { if (peers.isNotEmpty()) RemoteTasks.refreshOnline(); delay(5000) } }
 
     val needInput = (questions.map { it.sessionID } + perms.map { it.sessionID }).toSet()
     val list = sessions.filter {
@@ -126,6 +152,55 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
                             Txt("Add a computer", size = 16.sp, color = c.textDim)
                         }
                     }
+                }
+                item { Txt("Phones", Modifier.padding(start = 8.dp, top = 18.dp), size = 14.sp, color = c.textDim) }
+                item {
+                    SettingsGroup {
+                        SettingsRow(
+                            "Share this phone",
+                            subtitle = when {
+                                share.running -> "Accepting tasks · " + (share.urls.firstOrNull()?.removePrefix("http://") ?: "port ${share.port}")
+                                Graph.prefs.remoteShareOn -> share.message.ifBlank { "Waiting for the local server" }
+                                else -> "Let other paired phones send tasks here"
+                            },
+                            icon = Ic.Share,
+                            trailing = {
+                                OcSwitch(Graph.prefs.remoteShareOn) {
+                                    Graph.prefs.remoteShareOn = it
+                                    RemoteShare.reconcile()
+                                    if (it) shareSheet = true
+                                }
+                            },
+                        )
+                        if (Graph.prefs.remoteShareOn) {
+                            SettingsRow(
+                                "Pairing code",
+                                subtitle = if (share.running) "Show QR code and address" else share.message.ifBlank { "Start the server first" },
+                                icon = Ic.Globe,
+                                onClick = { if (share.running) shareSheet = true },
+                            )
+                        }
+                        peers.forEach { p ->
+                            PhoneRow(p, online[p.id] == true, { sendPeer = p }, { peerMenu = p })
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().background(c.surface).tap(scale = 1f) { addPhone = true }.padding(horizontal = 18.dp, vertical = 15.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(36.dp).clip(CircleShape).border(1.dp, c.border, CircleShape), contentAlignment = Alignment.Center) { Ico(Ic.Plus, tint = c.textDim, size = 18.dp) }
+                            Spacer(Modifier.width(14.dp))
+                            Txt("Add a phone", size = 16.sp, color = c.textDim)
+                        }
+                    }
+                }
+                if (rtasks.isNotEmpty()) {
+                    item {
+                        Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Txt("Remote tasks", Modifier.weight(1f), size = 14.sp, color = c.textDim)
+                            Txt("All", Modifier.clip(CircleShape).clickable { nav.push(Route.RemoteTasks) }.padding(horizontal = 10.dp, vertical = 4.dp), size = 15.sp, color = c.textDim)
+                        }
+                    }
+                    items(rtasks.take(3), key = { "rt-" + it.id }) { t -> CompactRemoteTask(t) }
                 }
                 item {
                     Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -169,6 +244,18 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
                     icon = Ic.Laptop, onClick = { scope.launch { sync.syncAll(manual = true) } },
                 )
                 app.ocmobile.ui.components.ChoiceRow("Remove device", false, { Graph.devices.remove(d.id); deviceMenu = null }, icon = Ic.Trash)
+            }
+        }
+    }
+    if (addPhone) AddPhoneSheet { addPhone = false }
+    if (shareSheet) SharePhoneSheet { shareSheet = false }
+    sendPeer?.let { p -> SendTaskSheet(p, { sendPeer = null }) }
+    peerMenu?.let { p ->
+        OcSheet({ peerMenu = null }, p.name) {
+            Column(Modifier.padding(bottom = 16.dp)) {
+                Txt(p.url, Modifier.padding(horizontal = 24.dp, vertical = 8.dp), size = 15.sp, color = c.textDim)
+                SettingsRow("Send a task", subtitle = "Ask this phone's agent to do something", icon = Ic.Chat, onClick = { peerMenu = null; sendPeer = p })
+                app.ocmobile.ui.components.ChoiceRow("Remove phone", false, { PairedPhones.remove(p.id); peerMenu = null }, icon = Ic.Trash)
             }
         }
     }
@@ -307,6 +394,185 @@ private fun AddDeviceSheet(onDismiss: () -> Unit) {
                         } finally { busy = false }
                     }
                 }, filled = true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneRow(p: Peer, online: Boolean, onClick: () -> Unit, onLong: () -> Unit) {
+    val c = Oc.c
+    Row(
+        Modifier.fillMaxWidth().background(c.surface).tap(scale = 1f, onLongClick = onLong, onClick = onClick).padding(horizontal = 18.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(36.dp).clip(CircleShape).background(c.text.copy(alpha = 0.05f)), contentAlignment = Alignment.Center) {
+            Ico(Ic.Phone, tint = c.textDim, size = 18.dp)
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Txt(p.name, size = 16.sp, maxLines = 1)
+            Txt((if (online) "" else "Offline · ") + p.url.removePrefix("http://"), size = 13.sp, color = c.textDim, maxLines = 1, raw = true)
+        }
+        Box(Modifier.size(9.dp).clip(CircleShape).then(if (online) Modifier.background(c.text) else Modifier.border(1.5.dp, c.textDim, CircleShape)))
+    }
+}
+
+@Composable
+private fun CompactRemoteTask(t: RemoteTask) {
+    val c = Oc.c
+    Column(Modifier.fillMaxWidth().sheetCard().padding(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Txt(t.peerName, Modifier.weight(1f), size = 15.sp, maxLines = 1)
+            if (t.status == "running" || t.status == "queued") Spinner(14.dp)
+            else Txt(if (t.status == "done") "done" else "failed", size = 13.sp, color = c.textDim)
+        }
+        Spacer(Modifier.height(4.dp))
+        Txt((if (t.output.isNotBlank()) t.output else t.error.ifBlank { t.prompt }).trim(), size = 14.sp, color = c.textDim, maxLines = 2)
+    }
+}
+
+private fun qrBitmap(text: String, size: Int = 640): Bitmap {
+    val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+    val pixels = IntArray(size * size)
+    for (y in 0 until size) {
+        val off = y * size
+        for (x in 0 until size) pixels[off + x] = if (matrix[x, y]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+    }
+    return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+}
+
+@Composable
+private fun SharePhoneSheet(onDismiss: () -> Unit) {
+    val c = Oc.c
+    val share by RemoteShare.state.collectAsState()
+    val payload = share.payloads.firstOrNull()
+    val bmp = remember(payload) { payload?.let { p -> runCatching { qrBitmap(p) }.getOrNull() } }
+    OcSheet(onDismiss, "Pair this phone", skipHalf = false) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Txt("On the other phone open Remote devices → Phones → Add a phone and scan this code. Both phones must be on the same network (or on Tailscale).", size = 16.sp, color = c.textDim, lineHeight = 22.sp)
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "Pairing QR code",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.size(240.dp).clip(Oc.round(14.dp)).background(androidx.compose.ui.graphics.Color.White).padding(8.dp),
+                )
+            } else {
+                Txt(share.message.ifBlank { "Start the local server to share this phone" }, size = 15.sp, color = c.textDim)
+            }
+            share.urls.forEach { url ->
+                Txt(url, size = 15.sp, family = Oc.mono)
+            }
+            payload?.let { p ->
+                Txt("Or paste this link on the other phone:", size = 14.sp, color = c.textDim)
+                Txt(p, Modifier.fillMaxWidth().clip(Oc.round(12.dp)).background(c.codeBg).padding(12.dp), size = 12.sp, family = Oc.mono)
+            }
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                SmallButton("New code", { RemoteShare.revokeToken() })
+            }
+            Txt("A new code revokes the old pairing token. Phones already paired need the new code.", size = 13.sp, color = c.textDim)
+        }
+    }
+}
+
+@Composable
+private fun AddPhoneSheet(onDismiss: () -> Unit) {
+    val c = Oc.c
+    var link by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    OcSheet(onDismiss, "Add a phone", skipHalf = false) {
+        Column(Modifier.imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Txt("On the other phone open Remote devices → Share this phone and show its pairing QR code. Pairing lets this phone send tasks to it.", size = 16.sp, color = c.textDim, lineHeight = 22.sp)
+            Box(
+                Modifier.fillMaxWidth().clip(Oc.pill).background(c.text).clickable {
+                    error = null
+                    val opts = com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions.Builder()
+                        .setBarcodeFormats(com.google.mlkit.vision.barcode.common.Barcode.FORMAT_QR_CODE).build()
+                    runCatching {
+                        com.google.mlkit.vision.codescanner.GmsBarcodeScanning.getClient(ctx, opts).startScan()
+                            .addOnSuccessListener { b ->
+                                if (PairLink.offer(b.rawValue.orEmpty())) onDismiss()
+                                else error = "That's not a cl0udly pairing code"
+                            }
+                            .addOnFailureListener { error = "The scanner isn't available. Paste the link instead." }
+                    }.onFailure { error = "The scanner isn't available. Paste the link instead." }
+                }.padding(vertical = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Ico(Ic.Camera, tint = c.bg, size = 20.dp); Spacer(Modifier.width(10.dp))
+                    Txt("Scan pairing QR", size = 16.sp, color = c.bg)
+                }
+            }
+            Txt("Or paste the pairing link:", size = 14.sp, color = c.textDim, modifier = Modifier.padding(top = 6.dp))
+            OcTextField(link, { link = it }, placeholder = "cl0udly://pair?...")
+            error?.let { Txt(it, size = 15.sp, color = c.danger) }
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                SmallButton("Pair", {
+                    if (link.isBlank()) { error = "Paste the pairing link"; return@SmallButton }
+                    if (PairLink.offer(link)) onDismiss() else error = "That's not a cl0udly pairing code"
+                }, filled = true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SendTaskSheet(peer: Peer, onDismiss: () -> Unit) {
+    val c = Oc.c
+    val scope = rememberCoroutineScope()
+    val tasks by RemoteTasks.tasks.collectAsState()
+    var text by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var sentId by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val current = sentId?.let { id -> tasks.firstOrNull { it.id == id } }
+    OcSheet(onDismiss, "Send task to ${peer.name}", skipHalf = false) {
+        Column(Modifier.imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (current == null) {
+                Txt("The task runs on ${peer.name} in a new chat with the Jailbreak agent. The answer comes back here.", size = 15.sp, color = c.textDim, lineHeight = 22.sp)
+                OcTextField(text, { text = it }, placeholder = "What should it do?", singleLine = false, minLines = 3)
+                error?.let { Txt(it, size = 15.sp, color = c.danger) }
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                    if (busy) Spinner(28.dp) else SmallButton("Send", {
+                        if (text.isBlank()) { error = "Write a task first"; return@SmallButton }
+                        busy = true; error = null
+                        scope.launch {
+                            try {
+                                val t = RemoteTasks.send(peer, text.trim())
+                                sentId = t.id
+                                text = ""
+                            } catch (e: Exception) {
+                                error = e.message?.takeIf { it.isNotBlank() } ?: "Can't reach ${peer.name}"
+                            } finally { busy = false }
+                        }
+                    }, filled = true)
+                }
+            } else {
+                Txt(
+                    when (current.status) {
+                        "done" -> "Done"
+                        "error" -> "Failed"
+                        "queued" -> "Queued"
+                        else -> "Running on ${current.peerName}…"
+                    },
+                    size = 18.sp,
+                )
+                Txt(current.prompt, size = 15.sp, color = c.textDim)
+                if (current.output.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Txt(current.output, size = 15.sp, maxLines = 16)
+                }
+                if (current.error.isNotBlank()) Txt(current.error, size = 14.sp, color = c.danger)
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                    SmallButton("Done", { onDismiss() })
+                }
             }
         }
     }

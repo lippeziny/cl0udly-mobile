@@ -88,6 +88,7 @@ dependencies {
     implementation(libs.coil.network)
     implementation(libs.coil.svg)
     implementation(libs.gms.code.scanner)
+    implementation(libs.zxing.core)
     implementation(libs.androidx.fragment)
 
     testImplementation(libs.junit)
