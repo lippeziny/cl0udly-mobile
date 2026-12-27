@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.7](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.6...v0.0.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* **agents:** show directory agents like Jailbreak in the picker ([9785743](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/9785743a6679cdd8c67a890c010e1d5c52a4ee14))
+
 ## [0.0.6](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.5...v0.0.6) (2026-12-27)
 
 
