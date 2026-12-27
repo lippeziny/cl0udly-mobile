@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# mtk-ipboost :: CLI
+# Uso: mtk-ip <hunt|rotate|status|ip|pool|endpoints|burned|doctor|install|uninstall|version>
+
+IPB_SELF="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+IPB_SELF_DIR="${IPB_SELF%/*}"
+export MTK_IPBOOST_HOME="${MTK_IPBOOST_HOME:-$HOME/.config/mtk-ipboost}"
+export MTK_IPBOOST_STATE="${MTK_IPBOOST_STATE:-$HOME/.local/share/mtk-ipboost}"
+export IPB_HOME="$MTK_IPBOOST_HOME" IPB_STATE="$MTK_IPBOOST_STATE"
+IPB_LIB_DIR="$IPB_HOME/lib"; [ -d "$IPB_LIB_DIR" ] || IPB_LIB_DIR="$IPB_SELF_DIR/../lib"
+export IPB_LIB="$IPB_LIB_DIR"
+export IPB_CONF="$IPB_HOME/mtk-ipboost.conf" IPB_LOG="$IPB_STATE/ipboost.log"
+export IPB_CLI="$IPB_HOME/bin/mtk-ip"
+LAUNCHER="${MTK_LAUNCHER:-$HOME/.config/opencode-infinite/app/opencode-infinite.sh}"
+IPB_BASH="$(command -v bash 2>/dev/null || true)"; [ -n "$IPB_BASH" ] || IPB_BASH="${BASH:-bash}"
+
+_ipb_boot() {
+  mkdir -p "$IPB_STATE" "$IPB_HOME" 2>/dev/null || true
+  if [ -f "$LAUNCHER" ]; then
+    # launcher atualizado pelo proprio app perde a linha do hook: reaplica sozinho
+    if ! grep -qF '# mtk-ipboost hook' "$LAUNCHER" 2>/dev/null; then
+      local _inst="$IPB_HOME/install.sh"
+      [ -f "$_inst" ] || _inst="$IPB_SELF_DIR/../install.sh"
+      [ -f "$_inst" ] && MTK_NO_BASHRC=1 "$IPB_BASH" "$_inst" --reapply --quiet >/dev/null 2>&1 || true
+    fi
+    export OCI_NO_MAIN=1
+    # shellcheck source=/dev/null
+    . "$LAUNCHER"
+    if ! declare -F ipb_hunt_new >/dev/null 2>&1; then
+      # shellcheck source=/dev/null
+      . "$IPB_HOME/hook.sh"
+    fi
+    load_cfg 2>/dev/null || true
+  else
+    # fora do app: carrega so' o nucleo (status/doctor/pool basicos)
+    local f
+    for f in core pool warp proxy tor hunt; do . "$IPB_LIB/$f.sh"; done
+    ipb_conf_load
+    if ! declare -F say >/dev/null 2>&1; then
+      say() { local _lvl="${1:-info}"; shift || true; printf '[%s] %s\n' "$_lvl" "$*"; }
+      tx() { printf '%s' "${1:-}"; }
+      probe_ip() {
+        [ "${PROBE:-0}" = 1 ] || [ "${PROBE_FORCE:-0}" = 1 ] || return 0
+        printf 'probe: launcher do app ausente; nao da para rodar o teste de limite\n' >&2
+        return 2
+      }
+      load_cfg() { :; }
+      STATE_DIR="${OCI_STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode-infinite}"
+      PROXY_PORT=$(ipb_conf_get "$STATE_DIR/config.env" PROXY_PORT 40000); [[ $PROXY_PORT =~ ^[0-9]+$ ]] || PROXY_PORT=40000
+      EGRESS=$(ipb_conf_get "$STATE_DIR/config.env" OC_EGRESS_DEFAULT WARP)
+    fi
+  fi
+  export IPB_HOME IPB_STATE IPB_CONF IPB_LOG IPB_LIB
+}
+
+_hr() { printf '%s\n' '------------------------------------------------------------'; }
+_ipb_usage() {
+  cat <<'EOF'
+mtk-ip — motor de IP do Mobile Toolkit (mtk-ipboost)
+
+  mtk-ip hunt [--egress warp|tor|proxy] [--country CC[,CC]] [--prefix P]
+              [--tries N] [--minutes M] [--interval S] [--probe]
+  mtk-ip rotate [--egress warp|tor|proxy]    uma rotacao so
+  mtk-ip status                              rota atual, hot.state, piscina
+  mtk-ip ip                                  imprime o IP de saida atual
+  mtk-ip pool status|fill [N]|clear          identidades WARP (wgcf) prontas
+  mtk-ip endpoints list|add EP|remove EP|reset
+  mtk-ip burned list|add CHAVE|clear
+  mtk-ip doctor                              diagnostico de pecas e rota
+  mtk-ip install [--reapply]                 instala/reinjeta o hook no launcher
+  mtk-ip uninstall [--purge]                 remove (restaura o launcher original)
+  mtk-ip version
+EOF
+}
+
+_cmd_ip() {
+  local tr
+  tr=$(ipb_trace "${PROXY_URL:-}") || tr=""
+  if [ -z "$tr" ] && [ -f "${STATE_DIR:-$HOME/.config/opencode-infinite}/warp-wg/proxy.port" ]; then
+    local pub; pub=$(tr -d '[:space:]' < "$STATE_DIR/warp-wg/proxy.port")
+    tr=$(ipb_trace "http://127.0.0.1:$pub") || tr=""
+  fi
+  [ -n "$tr" ] || { tr=$(ipb_trace '-') || tr=""; }
+  [ -n "$tr" ] || { echo 'sem IP: rota e internet direta nao responderam'; return 1; }
+  ipb_parse_trace <<< "$tr" || return 1
+  if [ -n "${1:-}" ] && [ "$1" = full ]; then printf '%s\n' "$tr"; else printf '%s\n' "$IPB_T_IP"; fi
+}
+
+_ipb_pub_port() {
+  local wg pub=""
+  wg="${WG:-$HOME/.config/opencode-infinite/warp-wg}"
+  [ -f "$wg/proxy.port" ] && pub=$(tr -d '[:space:]*"' < "$wg/proxy.port" 2>/dev/null)
+  [[ $pub =~ ^[0-9]+$ ]] || pub=${PROXY_PORT:-40000}
+  printf '%s' "$pub"
+}
+
+_ipb_count() { # linhas que comecam com epoch num arquivo (0 se ausente)
+  local n=0
+  [ -f "${1:-}" ] && n=$(grep -c '^[0-9]' "$1" 2>/dev/null || true)
+  printf '%s' "${n:-0}"
+}
+
+_cmd_status() {
+  local tr pub wg n target left burned
+  wg="${WG:-$HOME/.config/opencode-infinite/warp-wg}"; STATE_DIR="${STATE_DIR:-$HOME/.config/opencode-infinite}"
+  printf 'mtk-ipboost v%s · engine=%s · enabled=%s\n' "$IPB_VERSION" "$IPB_ENGINE" "$IPB_ENABLED"
+  pub=$(_ipb_pub_port)
+  printf 'rota: '
+  tr=$(ipb_trace "http://127.0.0.1:$pub") || tr=""
+  if [ -n "$tr" ] && ipb_parse_trace <<< "$tr"; then
+    printf 'ip=%s loc=%s colo=%s warp=%s (via 127.0.0.1:%s)\n' "$IPB_T_IP" "$IPB_T_LOC" "$IPB_T_COLO" "${IPB_T_WARP:-off}" "$pub"
+  else
+    tr=$(ipb_trace '-') || tr=""
+    if [ -n "$tr" ] && ipb_parse_trace <<< "$tr"; then printf 'ip=%s loc=%s (DIRETA, sem proxy)\n' "$IPB_T_IP" "$IPB_T_LOC"
+    else printf 'sem resposta\n'; fi
+  fi
+  if ipb_port_open "${TOR_SOCKS_PORT:-9050}"; then
+    tr=$(ipb_trace "http://127.0.0.1:${TOR_HTTP_PORT:-8118}") || tr=""
+    if [ -n "$tr" ] && ipb_parse_trace <<< "$tr"; then
+      printf 'tor: ip=%s loc=%s (via 127.0.0.1:%s)\n' "$IPB_T_IP" "$IPB_T_LOC" "${TOR_HTTP_PORT:-8118}"
+    else
+      printf 'tor: socks em %s, bridge sem resposta\n' "${TOR_SOCKS_PORT:-9050}"
+    fi
+  fi
+  if [ -f "$STATE_DIR/hot.state" ]; then
+    printf 'hot.state: '; tr '\n' ' ' < "$STATE_DIR/hot.state" | sed 's/[[:space:]]*$//'; printf '\n'
+  else printf 'hot.state: ausente\n'; fi
+  if [ -f "$wg/validated" ]; then
+    printf 'validated: '; tr '\n' ' ' < "$wg/validated" | sed 's/[[:space:]]*$//'; printf ' (idade %ss)\n' "$(( $(ipb_now) - $(stat -c %Y "$wg/validated" 2>/dev/null || echo 0) ))"
+  else printf 'validated: ausente\n'; fi
+  n=$(ipb_pool_count); target=${IPB_POOL_TARGET:-3}; left=$(ipb_pool_cooldown_left)
+  printf 'piscina wgcf: %s/%s prontas · cooldown %ss · ultimo registro %s\n' "$n" "$target" "$left" "$(ipb_kv_get "$IPB_STATE/pool.state" last 'nunca')"
+  if [ -f "$wg/last.flip" ]; then printf 'ultima troca (last.flip): ha %ss\n' "$(( $(ipb_now) - $(stat -c %Y "$wg/last.flip" 2>/dev/null || echo 0) ))"; fi
+  if [ -f "$STATE_DIR/warp-wg/wgcf-profile.conf" ] || [ -f "$wg/wgcf-profile.conf" ]; then printf 'perfil WARP: %s\n' "$wg/wgcf-profile.conf"; fi
+  burned=$(_ipb_count "$IPB_STATE/burned.list")
+  printf 'queimados na lista: %s · vistos: %s\n' "$burned" "$(_ipb_count "$IPB_STATE/seen.list")"
+}
+
+_cmd_doctor() {
+  local fails=0 wg c
+  ipb_warp_paths
+  wg="$WG"; STATE_DIR="${STATE_DIR:-$HOME/.config/opencode-infinite}"
+  _hr
+  if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 3 ]; }; then _ok "bash ${BASH_VERSION}"; else _bad "bash antigo (precisa 4.3+): ${BASH_VERSION:-?}"; fails=$((fails+1)); fi
+  for c in curl awk sed grep tr cut head tail sort wc stat mkdir mv rm cat sleep date timeout nohup; do command -v "$c" >/dev/null 2>&1 || { _bad "comando ausente: $c"; fails=$((fails+1)); }; done
+  if [ -f "$LAUNCHER" ]; then _ok "launcher: $LAUNCHER"; else _bad "launcher nao encontrado: $LAUNCHER"; fails=$((fails+1)); fi
+  if grep -q 'mtk-ipboost hook' "$LAUNCHER" 2>/dev/null; then _ok 'hook injetado no launcher'; else _warn 'hook NAO injetado (rode: mtk-ip install --reapply)'; fi
+  if declare -F ipb_hunt_new >/dev/null 2>&1; then _ok 'funcoes ipb_* carregadas'; else _bad 'hook nao carregou'; fails=$((fails+1)); fi
+  [ -x "${IPB_WGCF:-$HOME/.local/bin/wgcf}" ] && _ok "wgcf: $IPB_WGCF" || { _warn "wgcf ausente ($IPB_WGCF) — piscina/identidade WARP desligadas"; }
+  [ -x "${IPB_WIREPROXY:-$HOME/.local/bin/wireproxy}" ] && _ok "wireproxy: $IPB_WIREPROXY" || _warn 'wireproxy ausente — motor WARP desligado'
+  if ipb_front_resolve; then _ok "switchboard: $IPB_SWITCHBOARD"; else _warn 'switchboard ausente (binario e js) — motor WARP desligado'; fi
+  if command -v warp-cli >/dev/null 2>&1; then _ok "warp-cli: $(command -v warp-cli)"; else _warn 'warp-cli fora do PATH'; fi
+  [ -f "$wg/wgcf-profile.conf" ] && _ok "perfil WARP: $wg/wgcf-profile.conf" || _warn 'perfil WARP ainda nao gerado (warp_up inicial cria)'
+  _ok "piscina: $(ipb_pool_count)/${IPB_POOL_TARGET:-3} identidades · cooldown $(ipb_pool_cooldown_left)s"
+  if tr=$(ipb_trace '-') && ipb_parse_trace <<< "$tr"; then _ok "internet direta: $IPB_T_IP ($IPB_T_LOC)"; else _bad 'sem internet direta'; fails=$((fails+1)); fi
+  local pub; pub=$(_ipb_pub_port)
+  if tr=$(ipb_trace "http://127.0.0.1:$pub") && ipb_parse_trace <<< "$tr"; then
+    _ok "rota WARP em 127.0.0.1:$pub: ip=$IPB_T_IP loc=$IPB_T_LOC warp=${IPB_T_WARP:-off}"
+  else _warn "rota WARP em 127.0.0.1:$pub nao respondeu (normal se o WARP ainda nao subiu)"; fi
+  if grep -qa 'function not implemented' "$wg"/wireproxy.*.log 2>/dev/null; then
+    _bad 'wireproxy morreu com ENOSYS (accept4 do proot). Inicie o app com PROOT_NO_SECCOMP=1 (mtk-debian.sh novo)'; fails=$((fails+1))
+  else _ok 'sem ENOSYS nos logs do wireproxy'; fi
+  _ok 'nota: PROOT_NO_SECCOMP=1 e definido no host pelo mtk-debian.sh, nao dentro do proot'
+  _hr
+  [ "$fails" = 0 ] && { echo "doctor: OK"; return 0; } || { echo "doctor: $fails falha(s)"; return 1; }
+}
+_ok() { printf '  [ok]   %s\n' "$*"; }
+_warn() { printf '  [warn] %s\n' "$*"; }
+_bad() { printf '  [FAIL] %s\n' "$*"; }
+
+_cmd_pool() {
+  local sub="${1:-status}"; shift || true
+  case "$sub" in
+    status|list)
+      printf 'piscina: %s/%s prontas · cooldown %ss\n' "$(ipb_pool_count)" "${IPB_POOL_TARGET:-3}" "$(ipb_pool_cooldown_left)"
+      local f; for f in "$IPB_STATE"/pool/*.conf; do [ -f "$f" ] && printf '  %s\n' "${f##*/}"; done
+      return 0;;
+    fill)
+      local nowait=0 quiet=0 max=6
+      while [ $# -gt 0 ]; do case "$1" in --nowait) nowait=1;; --quiet) quiet=1;; *) [[ $1 =~ ^[0-9]+$ ]] && max=$1;; esac; shift; done
+      if [ "$quiet" = 1 ]; then ipb_pool_fill "$nowait" "$max" >/dev/null
+      else ipb_pool_fill "$nowait" "$max"; fi;;
+    clear) rm -f "$IPB_STATE"/pool/*.conf "$IPB_STATE"/pool/*.meta; echo 'piscina limpa';;
+    *) echo "uso: mtk-ip pool status|fill [N]|clear"; return 2;;
+  esac
+}
+
+_cmd_endpoints() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list) ipb_endpoints_candidates | awk '{ printf "%4d  %s\n", NR, $0 }';;
+    add) [ -n "${1:-}" ] && { printf '%s\n' "$1" >> "$IPB_HOME/endpoints.conf"; echo "adicionado: $1"; } || { echo 'uso: mtk-ip endpoints add IP:PORTA'; return 2; };;
+    remove)
+      [ -n "${1:-}" ] || { echo 'uso: mtk-ip endpoints remove IP:PORTA'; return 2; }
+      if [ -f "$IPB_HOME/endpoints.conf" ]; then
+        grep -vxF -- "$1" "$IPB_HOME/endpoints.conf" > "$IPB_HOME/endpoints.conf.tmp" || true
+        mv -f "$IPB_HOME/endpoints.conf.tmp" "$IPB_HOME/endpoints.conf"
+      fi
+      echo "removido: $1";;
+    reset) [ -f "$IPB_HOME/conf/endpoints.conf" ] && cp -f "$IPB_HOME/conf/endpoints.conf" "$IPB_HOME/endpoints.conf" && echo 'endpoints.conf restaurado' || echo 'conf/endpoints.conf nao encontrado';;
+    *) echo 'uso: mtk-ip endpoints list|add EP|remove EP|reset'; return 2;;
+  esac
+}
+
+_cmd_burned() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list) ipb_list_prune "$IPB_STATE/burned.list" "${IPB_BURN_TTL:-86400}"; [ -f "$IPB_STATE/burned.list" ] && cat "$IPB_STATE/burned.list" || echo '(vazio)';;
+    add) [ -n "${1:-}" ] && { local k; k=$(ipb_ip_key "$1") || k="$1"; ipb_burn_add "$k" manual; echo "queimado: $k"; } || { echo 'uso: mtk-ip burned add IP'; return 2; };;
+    clear) : > "$IPB_STATE/burned.list"; echo 'lista de queimados limpa';;
+    *) echo 'uso: mtk-ip burned list|add IP|clear'; return 2;;
+  esac
+}
+
+_cmd_hunt() {
+  local eg="" country="" prefix="" tries="" minutes="" interval="" probe=0 e
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --egress) eg="${2:-}"; shift 2;;
+      --country) country="${2:-}"; shift 2;;
+      --prefix) prefix="${2:-}"; shift 2;;
+      --tries) tries="${2:-}"; shift 2;;
+      --minutes) minutes="${2:-}"; shift 2;;
+      --interval) interval="${2:-}"; shift 2;;
+      --probe) probe=1; shift;;
+      *) echo "opcao desconhecida: $1" >&2; _ipb_usage >&2; return 2;;
+    esac
+  done
+  for _v in "tries:$tries:1:5000" "minutes:$minutes:1:1440" "interval:$interval:0:3600"; do
+    IFS=: read -r _n _val _lo _hi <<< "$_v"
+    [ -n "$_val" ] || continue
+    if ! [[ $_val =~ ^[0-9]+$ ]] || [ "$_val" -lt "$_lo" ] || [ "$_val" -gt "$_hi" ]; then
+      echo "--$_n invalido: $_val (use $_lo..$_hi)" >&2; return 2
+    fi
+  done
+  case "$eg" in
+    warp|WARP) EGRESS=WARP;; tor|TOR) EGRESS=TOR;; proxy|PROXY) EGRESS=PROXY;; none|NONE) EGRESS=NONE;;
+    '')
+      e=$(ipb_conf_get "${STATE_DIR:-$HOME/.config/opencode-infinite}/config.env" OC_EGRESS_DEFAULT WARP)
+      case "$e" in ASK|'') e=WARP;; esac
+      EGRESS=${e^^};;
+    *) echo "egress invalido: $eg (warp|tor|proxy|none)" >&2; return 2;;
+  esac
+  export EGRESS
+  [ -n "$country" ] && { TARGET_COUNTRY=$country; export TARGET_COUNTRY; }
+  [ -n "$prefix" ] && { TARGET_PREFIX=$prefix; export TARGET_PREFIX; }
+  [ -n "$tries" ] && export IPB_HUNT_TRIES="$tries"
+  [ -n "$minutes" ] && export IPB_HUNT_MINUTES="$minutes"
+  [ -n "$interval" ] && export IPB_HUNT_INTERVAL="$interval"
+  [ "$probe" = 1 ] && { PROBE=1; export PROBE; }
+  export PROBE_FORCE="${PROBE_FORCE:-0}"
+  local okcur=0 tr
+  # rota esperada pelo egress: WARP e TOR tem proxy local fixo; PROXY escolhe no egress_up
+  case "$EGRESS" in
+    WARP) PROXY_URL="${PROXY_URL:-http://127.0.0.1:${PROXY_PORT:-40000}}";;
+    TOR)  PROXY_URL="${PROXY_URL:-http://127.0.0.1:${TOR_HTTP_PORT:-8118}}";;
+    NONE) PROXY_URL="";;
+  esac
+  if [ "$EGRESS" != NONE ]; then
+    if [ -n "${PROXY_URL:-}" ]; then
+      tr=$(ipb_trace "$PROXY_URL") || tr=""
+      if [ -n "$tr" ] && ipb_parse_trace <<< "$tr" && ipb_route_ok_text "$tr"; then okcur=1; fi
+    fi
+    if [ "$okcur" != 1 ]; then
+      if ! ipb_egress_up; then echo 'nao consegui subir a rota de saida' >&2; return 1; fi
+    fi
+  fi
+  ipb_hunt_new; local rc=$?
+  if [ "$rc" = 0 ]; then
+    if tr=$(ipb_trace "${PROXY_URL:-}"); then ipb_parse_trace <<< "$tr" && printf 'IP final: %s (%s) via %s\n' "$IPB_T_IP" "$IPB_T_LOC" "$EGRESS"; fi
+  fi
+  return "$rc"
+}
+
+_cmd_rotate() {
+  local eg=""
+  while [ $# -gt 0 ]; do case "$1" in --egress) eg="${2:-}"; shift 2;; *) echo "opcao desconhecida: $1" >&2; return 2;; esac; done
+  case "$eg" in warp|WARP) EGRESS=WARP;; tor|TOR) EGRESS=TOR;; proxy|PROXY) EGRESS=PROXY;; '') :;; *) echo 'egress invalido' >&2; return 2;; esac
+  export EGRESS
+  ipb_egress_rotate || { echo 'rotacao falhou' >&2; return 1; }
+  if ipb_wait_route "${WARP_WAIT:-20}"; then printf 'novo IP: %s (%s) via %s\n' "$IPB_W_IP" "$IPB_W_LOC" "$EGRESS"; return 0; fi
+  echo 'rotacao aceita, mas a rota nao confirmou' >&2; return 1
+}
+
+[ $# -gt 0 ] || { _ipb_usage; exit 2; }
+CMD=$1; shift
+case "$CMD" in
+  _proxy-test) exec "$IPB_BASH" "$IPB_LIB/proxy_test.sh" "${1:-}";;
+  help|-h|--help) _ipb_usage; exit 0;;
+  # install/uninstall nao precisam carregar o launcher: ficam rapidos o
+  # bastante para o auto-reapply do ~/.bashrc rodar em todo login
+  install)
+    ipb_install_sh="$IPB_HOME/install.sh"
+    [ -f "$ipb_install_sh" ] || ipb_install_sh="$IPB_SELF_DIR/../install.sh"
+    exec "$IPB_BASH" "$ipb_install_sh" --reapply "$@";;
+  uninstall)
+    ipb_uninstall_sh="$IPB_HOME/uninstall.sh"
+    [ -f "$ipb_uninstall_sh" ] || ipb_uninstall_sh="$IPB_SELF_DIR/../uninstall.sh"
+    exec "$IPB_BASH" "$ipb_uninstall_sh" "$@";;
+esac
+_ipb_boot
+case "$CMD" in
+  version) printf 'mtk-ipboost %s\n' "$IPB_VERSION";;
+  ip) _cmd_ip "${1:-}";;
+  status) _cmd_status;;
+  doctor) _cmd_doctor;;
+  pool) _cmd_pool "$@";;
+  endpoints) _cmd_endpoints "$@";;
+  burned) _cmd_burned "$@";;
+  hunt) _cmd_hunt "$@";;
+  rotate) _cmd_rotate "$@";;
+  *) echo "comando desconhecido: $CMD" >&2; _ipb_usage >&2; exit 2;;
+esac

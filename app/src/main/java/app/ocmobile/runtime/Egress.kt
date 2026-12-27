@@ -34,15 +34,18 @@ import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
- * Exit-IP rotation for the free OpenCode models, ported from opencode-infinite.
+ * Exit-IP rotation for the free OpenCode models, using the exact Mobile TK mtk-ipboost engine
+ * (oc-switchboard + wireproxy + wgcf for WARP, Privoxy/Tor, or the free proxy list).
  *
- * The OpenCode server's traffic goes through a local TCP front (127.0.0.1:41000) that relays to the active
- * route: a Cloudflare WARP WireGuard tunnel run in user space by wireproxy (no root), a free HTTP proxy from
- * a public list, or Tor's HTTP tunnel. Because the server only sees the fixed front port, the route behind it
- * can be swapped without restarting the server: when a free model answers with a limit, a fresh exit IP is
- * brought up and the last message is sent again on the same model.
+ * The engine runs inside the Ubuntu rootfs under one long-lived proot session (the "holder"), because
+ * proot --kill-on-exit would otherwise take down wireproxy/switchboard/tor when a short command ends.
+ * OpenCode's traffic goes through a local TCP front on 127.0.0.1:41000 that relays to the engine's HTTP
+ * proxy address (usually 127.0.0.1:40000). Local, LAN and Tailscale destinations stay on the device.
+ * A route is only reported as ready after the trace through it shows WARP/plus (for WARP), gateway TLS
+ * succeeds, and the exit IP key actually changed on rotation.
  */
 object Egress {
     data class State(
@@ -71,17 +74,20 @@ object Egress {
     /** How many fresh exit IPs to try before giving up (same idea as ROTATE_TRIES_MAX in opencode-infinite). */
     const val MAX_TRIES = 4
     const val FRONT_PORT = 41000
-    private const val SLOT_A_PORT = 41011
-    private const val SLOT_B_PORT = 41012
-    private const val TOR_PORT = 41018
-    private const val EGRESS_ROOT = "/root/.config/cl0udly/egress"
-    private const val WARP_DIR = "$EGRESS_ROOT/warp"
-    private const val TOR_DIR = "$EGRESS_ROOT/tor"
-    private const val PROXY_LIST_URL =
-        "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text"
-    private val ENDPOINTS = listOf(
-        "188.114.97.1:2408", "188.114.96.1:2408", "188.114.99.1:2408", "188.114.98.1:2408",
-        "162.159.195.1:2408", "162.159.192.1:2408", "engage.cloudflareclient.com:2408",
+
+    private const val MTK_HOME = "/root/.config/mtk-ipboost"
+    private const val OC_STATE = "/root/.config/opencode-infinite"
+    private const val WG_DIR = "$OC_STATE/warp-wg"
+    private const val BIN_DIR = "/root/.local/bin"
+    private const val RUNNER = "$BIN_DIR/cl0udly-runner"
+    private const val WRAPPER = "$MTK_HOME/cl0udly-egress.sh"
+    private const val CMD_DIR = "/tmp/cl0udly-egress"
+
+    private val ASSET_FILES = listOf(
+        "hook.sh", "install.sh", "uninstall.sh", "mtk-ipboost.conf", "proxy_sources.txt",
+        "bin/mtk-ip", "conf/endpoints.conf", "warp-cli", "cl0udly-egress.sh",
+        "lib/core.sh", "lib/pool.sh", "lib/warp.sh", "lib/proxy.sh", "lib/tor.sh",
+        "lib/hunt.sh", "lib/proxy_test.sh",
     )
 
     /**
@@ -95,18 +101,16 @@ object Egress {
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
-    /** Its own scope: delayed cleanup of an old WARP slot outlives a screen. */
+    /** Its own scope: delayed work outlives a screen. */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
     private val frontLock = Any()
     private var serverSocket: ServerSocket? = null
     private var pool: ExecutorService? = null
     @Volatile private var candidates: List<Pair<String, Int>> = emptyList()
-    private val slots = HashMap<String, Process>()
-    private var activeSlot: String? = null
-    private var torProcess: Process? = null
-    private var torIp = ""
     private val logLock = Any()
+    private val holderLock = Any()
+    private var holder: Process? = null
 
     private data class Trace(val ip: String, val warp: String, val loc: String)
 
@@ -130,10 +134,14 @@ object Egress {
     }
 
     /** Brings the selected route up if it is not up yet; true when the front has a working exit. */
-    suspend fun ensureReady(): Boolean = mutex.withLock { ensureLocked(rotate = false) }
+    suspend fun ensureReady(): Boolean = mutex.withLock {
+        withContext(Dispatchers.IO) { ensureLocked(rotate = false) }
+    }
 
     /** Swaps the route for a brand-new exit IP (same preset). True when the front now uses a different exit. */
-    suspend fun rotate(chat: String = ""): Boolean = mutex.withLock { ensureLocked(rotate = true, chat = chat) }
+    suspend fun rotate(chat: String = ""): Boolean = mutex.withLock {
+        withContext(Dispatchers.IO) { ensureLocked(rotate = true, chat = chat) }
+    }
 
     /** Saves the preset, brings it up and restarts the server so it picks up the proxy environment. */
     suspend fun selectPreset(preset: String) {
@@ -142,7 +150,7 @@ object Egress {
         if (wasRunning) { Graph.runtime.stopServer(); delay(2000) }
         Graph.prefs.egressPreset = preset
         if (preset == "off") {
-            mutex.withLock { stopAllLocked() }
+            mutex.withLock { withContext(Dispatchers.IO) { stopAllLocked() } }
             _state.update { State(preset = "off") }
         } else {
             runCatching { ensureReady() }
@@ -163,54 +171,114 @@ object Egress {
             return false
         }
         val before = _state.value
-        // nothing to do when the route is already up and was verified on this preset
-        if (!rotate && before.preset == preset && before.phase == "ready" && before.clean != null) return true
+        // Already verified on this preset: confirm the route still answers before trusting it.
+        if (!rotate && before.preset == preset && before.phase == "ready") {
+            val hp = candidates.firstOrNull()
+            if (hp != null) {
+                val t = traceVia(hp.first, hp.second, 5000)
+                if (t != null && t.ip == before.ip &&
+                    (preset != "warp" || t.warp == "on" || t.warp == "plus") &&
+                    gatewayOk(hp.first, hp.second, 10_000)
+                ) return true
+                addLog("saved route stopped answering — bringing it up again")
+            }
+        }
         if (before.preset != preset) {
-            stopRoutesLocked()
-            _state.update { it.copy(preset = preset) }
+            stopBackendsLocked()
+            _state.update { it.copy(preset = preset, ip = "", warp = "", loc = "", backend = "", clean = null) }
+        }
+        if (!prepareGuest()) {
+            val msg = if (!Graph.paths.rootfsReady) "Install the Ubuntu environment first" else "Could not install the egress engine"
+            _state.update { it.copy(phase = "error", busy = false, preset = preset, message = msg, endedAt = System.currentTimeMillis()) }
+            addLog(msg)
+            return false
+        }
+        if (!ensureDeps(preset)) {
+            val msg = if (preset == "tor") "Could not install curl/tor/privoxy in Ubuntu" else "Could not install curl in Ubuntu"
+            _state.update { it.copy(phase = "error", busy = false, preset = preset, message = msg, endedAt = System.currentTimeMillis()) }
+            return false
         }
         val startedAt = System.currentTimeMillis()
         var ok = false
         var clean: Boolean? = null
         var failMsg = ""
+        var lastKey = keyOf(preset, before.ip)
         for (attempt in 1..MAX_TRIES) {
+            val doRotate = rotate || attempt > 1
             _state.update {
                 it.copy(
                     preset = preset, busy = true,
-                    phase = if (rotate || attempt > 1) "rotating" else "starting",
+                    phase = if (doRotate) "rotating" else "starting",
                     attempt = attempt, maxAttempts = MAX_TRIES, clean = null,
+                    ip = "", warp = "", loc = "", backend = "",
                     reason = when { chat.isNotBlank() -> "limit"; rotate -> "manual"; else -> "" },
                     chat = if (rotate) chat else "", message = "", endedAt = 0,
                 )
             }
-            if (rotate || attempt > 1) addLog("trying IP $attempt/$MAX_TRIES")
-            val up = try {
-                when (preset) {
-                    "warp" -> ensureWarpLocked(rotate || attempt > 1)
-                    "proxy" -> ensureProxyLocked(rotate || attempt > 1)
-                    "tor" -> ensureTorLocked(rotate || attempt > 1)
-                    else -> false
-                }
-            } catch (e: Exception) {
-                addLog("$preset failed: ${e.message}")
-                false
-            }
-            if (!up) {
+            addLog(if (doRotate) "trying IP $attempt/$MAX_TRIES" else "bringing $preset up")
+            val cmd = if (doRotate) "rotate" else "up"
+            val timeout = if (preset == "tor") 360_000L else 240_000L
+            val (rc, out) = guestRun("bash $WRAPPER $cmd $preset", timeout)
+            logGuestOutput(preset, out, hideProxyUrl = true)
+            if (rc == -2) {
+                addLog("$preset: engine timed out")
                 failMsg = when (preset) {
                     "warp" -> "Cloudflare WARP did not come up"
                     "proxy" -> "No working free proxy found"
                     "tor" -> "Tor did not come up"
                     else -> "Unknown route"
                 }
-                break
+                continue
             }
+            if (rc != 0) {
+                failMsg = when (preset) {
+                    "warp" -> "Cloudflare WARP did not come up"
+                    "proxy" -> "No working free proxy found"
+                    "tor" -> "Tor did not come up"
+                    else -> "Unknown route"
+                }
+                continue
+            }
+            val url = out.lines().lastOrNull { it.startsWith("PROXY_URL=") }?.substringAfter("=")?.trim().orEmpty()
+            val hp = parseProxyUrl(url)
+            if (hp == null) {
+                addLog("$preset: engine returned no proxy address")
+                failMsg = "No exit address from the $preset engine"
+                continue
+            }
+            val t = traceVia(hp.first, hp.second, 8000)
+            if (t == null) {
+                addLog("$preset: trace failed via ${hp.first}:${hp.second}")
+                failMsg = "No exit IP via $preset"
+                continue
+            }
+            if (preset == "warp" && t.warp != "on" && t.warp != "plus") {
+                addLog("warp: exit is not WARP (${t.warp.ifBlank { "off" }})")
+                failMsg = "Cloudflare WARP did not come up"
+                continue
+            }
+            if (!gatewayOk(hp.first, hp.second, 15_000)) {
+                addLog("$preset: opencode.ai TLS failed via ${hp.first}:${hp.second}")
+                failMsg = "Gateway TLS failed through the new route"
+                continue
+            }
+            val newKey = keyOf(preset, t.ip)
+            if (doRotate && lastKey.isNotBlank() && newKey == lastKey) {
+                addLog("$preset: exit is still $newKey — asking for another")
+                failMsg = "The exit IP did not change"
+                continue
+            }
+            candidates = listOf(hp)
+            setRoute(t, backendLabel(preset, hp))
+            lastKey = newKey
+            addLog("route $preset via ${hp.first}:${hp.second}: ${t.ip} ${t.loc}${if (t.warp.isNotBlank()) " warp=${t.warp}" else ""}")
             ok = true
             _state.update { it.copy(phase = "verifying", busy = true) }
             val res = probeLocked()
             clean = res
             if (res == false) {
                 addLog("IP ${_state.value.ip} is rate limited — trying another")
-                burnExitLocked(preset)
+                burnExit(t.ip)
                 ok = false
                 failMsg = "Every new IP was still rate limited"
                 continue
@@ -223,8 +291,6 @@ object Egress {
                 it.copy(
                     preset = preset, phase = "ready", busy = false, clean = clean, endedAt = now,
                     message = when (clean) { true -> "clean"; false -> "limit"; else -> "" },
-                    // keep the report on screen for a moment, then let it fade
-                    log = it.log,
                 )
             }
             if (clean != true) addLog("route ready: ${_state.value.ip} ${_state.value.loc}".trim())
@@ -237,7 +303,7 @@ object Egress {
                 message = failMsg.ifBlank { "No working exit IP" },
             )
         }
-        scope.launch { runCatching { addLog("no clean IP after ${((System.currentTimeMillis() - startedAt) / 1000)}s") } }
+        scope.launch { runCatching { addLog("no working exit after ${((System.currentTimeMillis() - startedAt) / 1000)}s") } }
         return false
     }
 
@@ -298,21 +364,17 @@ object Egress {
         }
     }
 
-    /** Remembers the exit that just failed the probe, so the route helpers never pick it again. */
-    private suspend fun burnExitLocked(preset: String) {
-        val ip = _state.value.ip
+    /** Remembers the exit that just failed the probe, so the engine never picks it again. */
+    private fun burnExit(ip: String) {
         if (ip.isBlank()) return
-        when (preset) {
-            "warp" -> runCatching { burnKey(Graph.paths.host(WARP_DIR), ip64(ip)) }
-            "proxy" -> runCatching {
-                File(Graph.paths.host(EGRESS_ROOT), "proxy.ip").writeText("")
-                File(Graph.paths.host(EGRESS_ROOT), "proxy.backend").writeText("")
-            }
-        }
+        val safe = ip.filter { it.isLetterOrDigit() || it == ':' || it == '.' }
+        if (safe.isEmpty()) return
+        val (rc, _) = guestRun("bash $WRAPPER burn $safe", 20_000)
+        if (rc != 0) addLog("could not burn $ip (rc=$rc)")
     }
 
     private fun stopAllLocked() {
-        stopRoutesLocked()
+        stopBackendsLocked()
         stopFront()
         _state.update { it.copy(preset = "off", phase = "idle", ip = "", warp = "", loc = "", backend = "", message = "", busy = false) }
     }
@@ -568,60 +630,14 @@ object Egress {
         }
     }
 
-    // ---------- route helpers ----------
+    // ---------- guest holder + engine files ----------
 
-    private fun slotPort(slot: String) = if (slot == "b") SLOT_B_PORT else SLOT_A_PORT
-
-    private fun stopSlot(slot: String) {
-        val p = slots.remove(slot)
-        val dir = Graph.paths.host(WARP_DIR)
-        val pidFile = File(dir, "wireproxy.$slot.pid")
-        killPidFile(pidFile, "wireproxy")
-        if (p != null) {
-            runCatching { p.destroy() }
-            if (p.isAlive) runCatching { p.destroyForcibly() }
+    private fun logGuestOutput(preset: String, out: String, hideProxyUrl: Boolean) {
+        val lines = out.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        for (line in lines.takeLast(12)) {
+            if (hideProxyUrl && line.startsWith("PROXY_URL=")) continue
+            addLog("$preset: ${line.take(200)}")
         }
-        runCatching { pidFile.delete() }
-    }
-
-    /** Kills the process behind a pidfile after checking its cmdline, so a recycled pid is never touched. */
-    private fun killPidFile(pidFile: File, marker: String) {
-        val pid = runCatching { pidFile.readText().trim().toInt() }.getOrNull() ?: return
-        if (pid <= 0) return
-        val cmd = runCatching { File("/proc/$pid/cmdline").readBytes().toString(Charsets.ISO_8859_1) }.getOrNull() ?: return
-        if (!cmd.contains(marker)) return
-        runCatching { android.os.Process.sendSignal(pid, 9) }
-    }
-
-    private fun slotEnosys(dir: File, slot: String): Boolean =
-        runCatching { File(dir, "wireproxy.$slot.log").readText().contains("function not implemented") }.getOrDefault(false)
-
-    /** True when opencode.ai completes TLS through the proxy: trace alone can succeed on a dead exit. */
-    private fun gatewayOk(proxyHost: String, proxyPort: Int, timeoutMs: Int = 12_000): Boolean {
-        var conn: HttpURLConnection? = null
-        return try {
-            val url = URL("https://opencode.ai/")
-            val c = url.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, proxyPort))) as HttpURLConnection
-            conn = c
-            c.connectTimeout = timeoutMs
-            c.readTimeout = timeoutMs
-            c.instanceFollowRedirects = false
-            c.setRequestProperty("User-Agent", "Mozilla/5.0")
-            val code = c.responseCode
-            code in 200..299 || code in 300..399 || code == 401 || code == 403 || code == 404
-        } catch (_: Exception) {
-            false
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
-
-    private fun stopRoutesLocked() {
-        for (k in slots.keys.toList()) stopSlot(k)
-        activeSlot = null
-        stopTorLocked()
-        torIp = ""
-        candidates = emptyList()
     }
 
     private fun addLog(line: String) {
@@ -631,16 +647,159 @@ object Egress {
         synchronized(logLock) { _state.update { it.copy(log = (it.log + clean).takeLast(80)) } }
     }
 
-    private fun installBinary(name: String, asset: String): Boolean {
-        val src = File(Graph.paths.nativeDir, asset)
-        if (!src.isFile) { addLog("missing $asset in the apk"); return false }
-        val dst = Graph.paths.host("/usr/local/bin/$name")
+    private fun holderAlive(): Boolean = synchronized(holderLock) { holder?.isAlive == true }
+
+    private fun ensureHolder(): Boolean = synchronized(holderLock) {
+        if (holder?.isAlive == true) return@synchronized true
+        val log = File(Graph.paths.tmp, "egress-runner.log")
+        log.parentFile?.mkdirs()
+        val p = runCatching {
+            Graph.runtime.startGuest(
+                listOf("/bin/bash", RUNNER), "/root", emptyMap(), log, hostEnv = EGRESS_HOST_ENV,
+            )
+        }.onFailure { addLog("runner failed to start: ${it.message}") }.getOrNull()
+        if (p == null) { addLog("egress holder did not start"); return@synchronized false }
+        holder = p
+        addLog("egress holder started")
+        true
+    }
+
+    private fun stopHolder() {
+        val p = synchronized(holderLock) { holder.also { holder = null } }
+        if (p != null) {
+            runCatching { p.destroy() }
+            runCatching { p.waitFor(2, TimeUnit.SECONDS) }
+            if (p.isAlive) runCatching { p.destroyForcibly() }
+        }
+        val dir = Graph.paths.host(CMD_DIR)
+        runCatching { dir.listFiles()?.forEach { it.delete() } }
+    }
+
+    /** Runs a shell script inside the holder session and waits for its rc + captured output. */
+    private fun guestRun(script: String, timeoutMs: Long): Pair<Int, String> {
+        if (!ensureHolder()) return -1 to "holder did not start"
+        val dir = Graph.paths.host(CMD_DIR)
+        if (!dir.isDirectory && !dir.mkdirs()) return -1 to "could not create command dir"
+        val id = "c" + System.nanoTime() + "-" + (0..999).random()
+        val cmd = File(dir, "$id.cmd")
+        val tmp = File(dir, "$id.cmd.tmp")
+        runCatching { tmp.writeText(script + "\n") }.getOrElse { return -1 to "could not write command" }
+        if (!tmp.renameTo(cmd)) { runCatching { tmp.delete() }; return -1 to "could not queue command" }
+        val rcFile = File(dir, "$id.rc")
+        val outFile = File(dir, "$id.out")
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (rcFile.isFile) {
+                val rc = runCatching { rcFile.readText().trim().toInt() }.getOrDefault(-1)
+                val out = runCatching { outFile.readText() }.getOrDefault("")
+                runCatching { rcFile.delete() }
+                runCatching { outFile.delete() }
+                return rc to out
+            }
+            if (!holderAlive()) return -1 to "holder exited"
+            try { Thread.sleep(120) } catch (_: InterruptedException) { return -1 to "interrupted" }
+        }
+        runCatching { cmd.delete() }
+        runCatching { outFile.delete() }
+        return -2 to ""
+    }
+
+    private fun copyAsset(asset: String, guestPath: String, exec: Boolean): Boolean = runCatching {
+        val f = Graph.paths.host(guestPath)
+        f.parentFile?.mkdirs()
+        Graph.app.assets.open(asset).use { inp -> f.outputStream().use { out -> inp.copyTo(out) } }
+        f.setExecutable(exec, false)
+        true
+    }.getOrElse { addLog("asset $asset: ${it.message}"); false }
+
+    private fun copyNative(nativeName: String, guestPath: String): Boolean {
+        val src = File(Graph.paths.nativeDir, nativeName)
+        if (!src.isFile) { addLog("missing $nativeName in the apk"); return false }
         return runCatching {
+            val dst = Graph.paths.host(guestPath)
             dst.parentFile?.mkdirs()
             if (!dst.isFile || dst.length() != src.length()) src.copyTo(dst, overwrite = true)
             dst.setExecutable(true, false)
             true
-        }.getOrElse { addLog("could not install $name: ${it.message}"); false }
+        }.getOrElse { addLog("native $nativeName: ${it.message}"); false }
+    }
+
+    private fun writeGuestText(guestPath: String, text: String, exec: Boolean = false): Boolean {
+        return runCatching {
+            val f = Graph.paths.host(guestPath)
+            f.parentFile?.mkdirs()
+            val tmp = File(f.parentFile, f.name + ".tmp")
+            tmp.writeText(text)
+            tmp.setExecutable(exec, false)
+            if (!tmp.renameTo(f)) {
+                f.delete()
+                if (!tmp.renameTo(f)) {
+                    tmp.delete()
+                    return@runCatching false
+                }
+            }
+            f.setExecutable(exec, false)
+            true
+        }.getOrElse { addLog("write $guestPath: ${it.message}"); false }
+    }
+
+    private fun prepareGuest(): Boolean {
+        if (!Graph.paths.rootfsReady) return false
+        val execFiles = setOf("bin/mtk-ip", "warp-cli", "lib/proxy_test.sh", "cl0udly-egress.sh")
+        var ok = true
+        for (rel in ASSET_FILES) {
+            if (!copyAsset("mtk-ipboost/$rel", "$MTK_HOME/$rel", rel in execFiles)) ok = false
+        }
+        if (!copyAsset("mtk-ipboost/cl0udly-runner.sh", RUNNER, true)) ok = false
+        if (!copyAsset("mtk-ipboost/bin/mtk-ip", "$BIN_DIR/mtk-ip", true)) ok = false
+        if (!copyNative("libwgcf.so", "$BIN_DIR/wgcf")) ok = false
+        if (!copyNative("libwireproxy.so", "$BIN_DIR/wireproxy")) ok = false
+        if (!copyNative("liboc_switchboard.so", "$OC_STATE/bin/oc-switchboard")) ok = false
+        val cfg = Graph.paths.host("$OC_STATE/config.env")
+        if (!cfg.isFile || cfg.length() == 0L) {
+            writeGuestText("$OC_STATE/config.env", "PROXY_PORT=40000\nOC_EGRESS_DEFAULT=WARP\n")
+        }
+        // carry over a WARP identity registered by the previous version
+        val newProfile = Graph.paths.host("$WG_DIR/wgcf-profile.conf")
+        val oldProfile = Graph.paths.host("/root/.config/cl0udly/egress/warp/wgcf-profile.conf")
+        if ((!newProfile.isFile || newProfile.length() < 20) && oldProfile.isFile && oldProfile.length() >= 20) {
+            runCatching { newProfile.parentFile?.mkdirs(); oldProfile.copyTo(newProfile, overwrite = true) }
+        }
+        return ok
+    }
+
+    private suspend fun ensureDeps(preset: String): Boolean {
+        val needTor = preset == "tor"
+        val script = buildString {
+            appendLine("export DEBIAN_FRONTEND=noninteractive")
+            appendLine("export PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            appendLine("need=0")
+            appendLine("command -v curl >/dev/null 2>&1 || need=1")
+            appendLine("command -v bash >/dev/null 2>&1 || need=1")
+            if (needTor) {
+                appendLine("command -v tor >/dev/null 2>&1 || need=1")
+                appendLine("command -v privoxy >/dev/null 2>&1 || need=1")
+            }
+            appendLine("if [ \"\$need\" = 1 ]; then")
+            appendLine("  apt-get update >/dev/null 2>&1 || true")
+            appendLine("  apt-get install -y --no-install-recommends curl ca-certificates" + if (needTor) " tor privoxy" else "" + " 2>&1 | tail -n 15")
+            appendLine("fi")
+            appendLine("command -v curl >/dev/null 2>&1 || exit 1")
+            if (needTor) {
+                appendLine("command -v tor >/dev/null 2>&1 || exit 1")
+                appendLine("command -v privoxy >/dev/null 2>&1 || exit 1")
+            }
+            appendLine("exit 0")
+        }
+        val (rc, out) = guestRun(script, if (needTor) 600_000 else 300_000)
+        if (out.isNotBlank()) logGuestOutput("dep", out, hideProxyUrl = true)
+        if (rc != 0) addLog("guest dependencies missing (rc=$rc)")
+        return rc == 0
+    }
+
+    private fun stopBackendsLocked() {
+        candidates = emptyList()
+        stopHolder()
     }
 
     private fun setRoute(t: Trace, backend: String) {
@@ -681,15 +840,23 @@ object Egress {
         }
     }
 
-    private fun httpGetText(url: String, timeoutMs: Int): String {
-        val c = URL(url).openConnection() as HttpURLConnection
+    /** True when opencode.ai completes TLS through the proxy: trace alone can succeed on a dead exit. */
+    private fun gatewayOk(proxyHost: String, proxyPort: Int, timeoutMs: Int = 12_000): Boolean {
+        var conn: HttpURLConnection? = null
         return try {
+            val url = URL("https://opencode.ai/")
+            val c = url.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, proxyPort))) as HttpURLConnection
+            conn = c
             c.connectTimeout = timeoutMs
             c.readTimeout = timeoutMs
+            c.instanceFollowRedirects = false
             c.setRequestProperty("User-Agent", "Mozilla/5.0")
-            if (c.responseCode !in 200..299) "" else c.inputStream.bufferedReader().use { it.readText() }
+            val code = c.responseCode
+            code in 200..299 || code in 300..399 || code == 401 || code == 403 || code == 404
+        } catch (_: Exception) {
+            false
         } finally {
-            runCatching { c.disconnect() }
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -698,307 +865,24 @@ object Egress {
         return if (s.contains(':')) s.split(':').take(4).joinToString(":") else s
     }
 
-    private fun parseHostPort(s: String): Pair<String, Int>? {
-        val i = s.lastIndexOf(':')
-        if (i <= 0) return null
-        val p = s.substring(i + 1).toIntOrNull() ?: return null
-        if (p !in 1..65535) return null
-        return s.substring(0, i) to p
+    private fun keyOf(preset: String, ip: String): String {
+        val raw = ip.trim()
+        if (raw.isEmpty()) return ""
+        return if (preset == "warp") ip64(raw) else raw
     }
 
-    // ---------- WARP (wgcf + wireproxy, no root) ----------
-
-    private suspend fun ensureWarpLocked(rotate: Boolean): Boolean {
-        if (!installBinary("wgcf", "libwgcf.so") || !installBinary("wireproxy", "libwireproxy.so")) return false
-        val dir = Graph.paths.host(WARP_DIR)
-        dir.mkdirs()
-        val profile = File(dir, "wgcf-profile.conf")
-        if (!profile.isFile || profile.length() < 20) {
-            addLog("registering a WARP peer")
-            val r1 = runGuestLogged(listOf("/usr/local/bin/wgcf", "register", "--accept-tos"), WARP_DIR, 90)
-            if (r1 == 0) runGuestLogged(listOf("/usr/local/bin/wgcf", "generate"), WARP_DIR, 60)
-            if (!profile.isFile || profile.length() < 20) {
-                addLog("wgcf did not produce a profile (rc=$r1)")
-                return false
-            }
-        }
-        val cur = activeSlot
-        if (!rotate && cur != null) {
-            val proc = slots[cur]
-            if (proc != null && proc.isAlive) {
-                val t = traceVia("127.0.0.1", slotPort(cur))
-                if (t != null && (t.warp == "on" || t.warp == "plus") && gatewayOk("127.0.0.1", slotPort(cur))) {
-                    setActive(cur)
-                    setRoute(t, "warp:$cur")
-                    return true
-                }
-            }
-        }
-        return rotateWarpLocked(dir, profile)
+    private fun parseProxyUrl(url: String): Pair<String, Int>? {
+        val a = url.trim()
+        if (a.isEmpty()) return null
+        val afterScheme = if (a.contains("://")) a.substringAfter("://") else a
+        val authority = afterScheme.substringBefore('/')
+        return parseAuthority(authority, 80)
     }
 
-    private suspend fun runGuestLogged(argv: List<String>, cwd: String, timeoutSec: Long): Int =
-        runCatching {
-            Graph.runtime.runGuest(
-                argv, cwd = cwd, timeoutSec = timeoutSec, log = true, hostEnv = EGRESS_HOST_ENV,
-                onLine = { addLog("wgcf: $it") },
-            )
-        }.getOrElse { addLog("exec failed: ${it.message}"); -1 }
-
-    private fun nextEndpoint(dir: File): String {
-        val f = File(dir, "endpoint.idx")
-        val raw = runCatching { f.readText().trim().toInt() }.getOrDefault(0)
-        val idx = if (raw in ENDPOINTS.indices) raw else 0
-        runCatching { f.writeText(((idx + 1) % ENDPOINTS.size).toString()) }
-        return ENDPOINTS[idx]
-    }
-
-    private fun loadUsed(dir: File): MutableSet<String> {
-        val f = File(dir, "used64")
-        val now = System.currentTimeMillis() / 1000
-        val kept = mutableListOf<Pair<Long, String>>()
-        runCatching {
-            f.readLines().forEach { line ->
-                val p = line.trim().split(Regex("\\s+"))
-                if (p.size >= 2) {
-                    val t = p[0].toLongOrNull() ?: return@forEach
-                    if (now - t < 86_400) kept.add(t to p[1])
-                }
-            }
-        }
-        runCatching { f.writeText(kept.joinToString("\n") { "${it.first} ${it.second}" }) }
-        return kept.map { it.second }.toMutableSet()
-    }
-
-    private fun burnKey(dir: File, key: String) {
-        if (key.isBlank()) return
-        val now = System.currentTimeMillis() / 1000
-        runCatching { File(dir, "used64").appendText("$now $key\n") }
-    }
-
-    private fun slotConfig(profile: String, endpoint: String, port: Int): String {
-        val lines = profile.lines().toMutableList()
-        var replaced = false
-        for (i in lines.indices) {
-            val tr = lines[i].trimStart()
-            if (tr.startsWith("Endpoint", ignoreCase = true) && (tr.length == 8 || tr[8] == ' ' || tr[8] == '=')) {
-                lines[i] = "Endpoint = $endpoint"
-                replaced = true
-                break
-            }
-        }
-        val sb = StringBuilder(lines.joinToString("\n").trimEnd())
-        if (!replaced) sb.append("\nEndpoint = ").append(endpoint)
-        sb.append("\n\n[http]\nBindAddress = 127.0.0.1:").append(port).append("\n")
-        return sb.toString()
-    }
-
-    private fun setActive(slot: String, keepOld: String? = null) {
-        activeSlot = slot
-        val list = mutableListOf("127.0.0.1" to slotPort(slot))
-        if (keepOld != null && keepOld != slot && slots[keepOld]?.isAlive == true) list.add("127.0.0.1" to slotPort(keepOld))
-        candidates = list
-        runCatching { File(Graph.paths.host(WARP_DIR), "backend.cur").writeText(slot) }
-    }
-
-    private suspend fun rotateWarpLocked(dir: File, profile: File): Boolean {
-        val profileText = runCatching { profile.readText() }.getOrNull() ?: return false
-        val old = activeSlot
-        val oldTrace = if (old != null && slots[old]?.isAlive == true) traceVia("127.0.0.1", slotPort(old), 4000) else null
-        val oldKey = oldTrace?.let { ip64(it.ip) }
-        val target = if (old == "a") "b" else "a"
-        stopSlot(target)
-        val used = loadUsed(dir)
-        var okTrace: Trace? = null
-        for (tryNo in 1..8) {
-            val ep = nextEndpoint(dir)
-            val conf = File(dir, "wireproxy.$target.conf")
-            val wrote = runCatching { conf.writeText(slotConfig(profileText, ep, slotPort(target))) }.isSuccess
-            if (!wrote) { addLog("could not write the slot config"); continue }
-            val pidFile = File(dir, "wireproxy.$target.pid")
-            runCatching { pidFile.delete() }
-            // $$ is the shell pid, which exec hands to wireproxy, so the pidfile can kill the real tracee.
-            val proc = runCatching {
-                Graph.runtime.startGuest(
-                    listOf(
-                        "/bin/sh", "-c",
-                        "echo \$\$ > $WARP_DIR/wireproxy.$target.pid; exec /usr/local/bin/wireproxy -c $WARP_DIR/wireproxy.$target.conf",
-                    ),
-                    WARP_DIR, emptyMap(), File(dir, "wireproxy.$target.log"),
-                    hostEnv = EGRESS_HOST_ENV,
-                )
-            }.getOrNull()
-            if (proc == null) { addLog("try $tryNo via $ep: wireproxy would not start"); continue }
-            slots[target] = proc
-            var got: Trace? = null
-            for (wait in 1..8) {
-                delay(1000)
-                if (!proc.isAlive) break
-                val t = traceVia("127.0.0.1", slotPort(target), 4000)
-                if (t != null && (t.warp == "on" || t.warp == "plus")) { got = t; break }
-                if (slotEnosys(dir, target)) break
-            }
-            if (got == null) {
-                addLog(if (slotEnosys(dir, target)) "try $tryNo via $ep: proot accept4 ENOSYS" else "try $tryNo via $ep: no WARP route")
-                stopSlot(target)
-                continue
-            }
-            if (!gatewayOk("127.0.0.1", slotPort(target))) {
-                addLog("try $tryNo via $ep: opencode.ai TLS failed")
-                stopSlot(target)
-                continue
-            }
-            val key = ip64(got.ip)
-            if (oldKey != null && key == oldKey) { addLog("try $tryNo via $ep: same exit /64 $key"); stopSlot(target); continue }
-            if (key in used) { addLog("try $tryNo via $ep: $key was burned"); stopSlot(target); continue }
-            okTrace = got
-            break
-        }
-        val t = okTrace
-        if (t == null) {
-            addLog("no new WARP exit after 8 tries")
-            if (old != null && slots[old]?.isAlive == true) setActive(old) else candidates = emptyList()
-            return false
-        }
-        if (oldKey != null) burnKey(dir, oldKey)
-        setActive(target, old)
-        setRoute(t, "warp:$target")
-        addLog("warp $target: ${t.ip} ${t.loc} warp=${t.warp}")
-        if (old != null) {
-            scope.launch {
-                delay(15_000)
-                mutex.withLock { if (activeSlot != old) stopSlot(old) }
-            }
-        }
-        return true
-    }
-
-    // ---------- free proxy list ----------
-
-    private suspend fun ensureProxyLocked(rotate: Boolean): Boolean {
-        val dir = Graph.paths.host(EGRESS_ROOT)
-        dir.mkdirs()
-        val backendFile = File(dir, "proxy.backend")
-        val ipFile = File(dir, "proxy.ip")
-        if (!rotate) {
-            val hp = parseHostPort(runCatching { backendFile.readText().trim() }.getOrDefault(""))
-            if (hp != null) {
-                val t = traceVia(hp.first, hp.second, 6000)
-                if (t != null) { setProxyBackend(hp.first, hp.second, t); return true }
-            }
-        }
-        val oldIp = if (rotate) _state.value.ip.ifBlank { runCatching { ipFile.readText().trim() }.getOrDefault("") } else ""
-        addLog("fetching the free proxy list")
-        val listText = runCatching { httpGetText(PROXY_LIST_URL, 10_000) }.getOrNull().orEmpty()
-        val found = Regex("([0-9]{1,3}(?:\\.[0-9]{1,3}){3}):([0-9]{2,5})").findAll(listText)
-            .mapNotNull { m ->
-                val h = m.groupValues[1]
-                val p = m.groupValues[2].toIntOrNull() ?: return@mapNotNull null
-                if (h.split('.').any { (it.toIntOrNull() ?: 256) !in 0..255 } || p !in 1..65535) null else (h to p)
-            }
-            .toList().distinct().shuffled().take(200)
-        if (found.isEmpty()) { addLog("no proxies in the list"); return false }
-        var fallback: Pair<Pair<String, Int>, Trace>? = null
-        var tries = 0
-        for (hp in found) {
-            if (++tries > 20) break
-            val t = traceVia(hp.first, hp.second, 4000) ?: continue
-            if (oldIp.isBlank() || t.ip != oldIp) {
-                runCatching { ipFile.writeText(t.ip) }
-                addLog("proxy ${hp.first}:${hp.second} -> ${t.ip} ${t.loc}")
-                setProxyBackend(hp.first, hp.second, t)
-                return true
-            }
-            if (fallback == null) fallback = hp to t
-        }
-        val fb = fallback
-        if (fb != null) {
-            runCatching { ipFile.writeText(fb.second.ip) }
-            setProxyBackend(fb.first.first, fb.first.second, fb.second)
-            return true
-        }
-        addLog("tried $tries proxies, none answered")
-        return false
-    }
-
-    private fun setProxyBackend(host: String, port: Int, t: Trace) {
-        candidates = listOf(host to port)
-        runCatching { File(Graph.paths.host(EGRESS_ROOT), "proxy.backend").writeText("$host:$port") }
-        setRoute(t, "proxy $host:$port")
-    }
-
-    // ---------- Tor ----------
-
-    private suspend fun ensureTorLocked(rotate: Boolean): Boolean {
-        val dir = Graph.paths.host(TOR_DIR)
-        dir.mkdirs()
-        if (!Graph.paths.host("/usr/bin/tor").isFile) {
-            addLog("installing tor in Ubuntu")
-            val rc = runCatching {
-                Graph.runtime.runGuest(
-                    listOf("/bin/bash", "-lc", "apt-get update >/dev/null 2>&1 && apt-get install -y --no-install-recommends tor"),
-                    cwd = "/root", timeoutSec = 600, log = true, hostEnv = EGRESS_HOST_ENV,
-                    onLine = { addLog("apt: $it") },
-                )
-            }.getOrElse { addLog("apt failed: ${it.message}"); -1 }
-            if (!Graph.paths.host("/usr/bin/tor").isFile) { addLog("tor not installed (rc=$rc)"); return false }
-        }
-        val cur = torProcess
-        if (!rotate && cur != null && cur.isAlive) {
-            val t = traceVia("127.0.0.1", TOR_PORT)
-            if (t != null) {
-                torIp = t.ip
-                candidates = listOf("127.0.0.1" to TOR_PORT)
-                setRoute(t, "tor")
-                return true
-            }
-        }
-        val oldIp = if (rotate) torIp.ifBlank { _state.value.ip } else ""
-        val rounds = if (rotate) 3 else 2
-        for (round in 1..rounds) {
-            stopTorLocked()
-            delay(500)
-            val proc = runCatching {
-                Graph.runtime.startGuest(
-                    listOf(
-                        "/bin/sh", "-c",
-                        "echo \$\$ > $TOR_DIR/tor.pid; exec /usr/bin/tor --SocksPort 0" +
-                            " --HTTPTunnelPort 127.0.0.1:$TOR_PORT --DataDirectory $TOR_DIR/data --Log 'notice stdout'",
-                    ),
-                    "/root", emptyMap(), File(dir, "tor.log"),
-                    hostEnv = EGRESS_HOST_ENV,
-                )
-            }.getOrNull()
-            if (proc == null) { addLog("tor would not start"); continue }
-            torProcess = proc
-            var got: Trace? = null
-            for (wait in 1..45) {
-                delay(1000)
-                if (!proc.isAlive) break
-                val t = traceVia("127.0.0.1", TOR_PORT, 4000)
-                if (t != null) { got = t; break }
-            }
-            if (got == null) { addLog("tor round $round: no exit yet"); stopTorLocked(); continue }
-            if (oldIp.isNotBlank() && got.ip == oldIp) { addLog("tor round $round: same exit, restarting"); continue }
-            torIp = got.ip
-            candidates = listOf("127.0.0.1" to TOR_PORT)
-            setRoute(got, "tor")
-            addLog("tor: ${got.ip} ${got.loc}")
-            return true
-        }
-        addLog("tor: no working exit")
-        return false
-    }
-
-    private fun stopTorLocked() {
-        val p = torProcess
-        torProcess = null
-        val pidFile = File(Graph.paths.host(TOR_DIR), "tor.pid")
-        killPidFile(pidFile, "/usr/bin/tor")
-        runCatching { pidFile.delete() }
-        if (p != null) {
-            runCatching { p.destroy() }
-            if (p.isAlive) runCatching { p.destroyForcibly() }
-        }
+    private fun backendLabel(preset: String, hp: Pair<String, Int>): String = when (preset) {
+        "warp" -> "warp (mtk-ipboost)"
+        "tor" -> "tor (${hp.first}:${hp.second})"
+        "proxy" -> "proxy ${hp.first}:${hp.second}"
+        else -> preset
     }
 }
