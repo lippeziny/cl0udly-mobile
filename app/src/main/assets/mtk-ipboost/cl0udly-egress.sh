@@ -5,6 +5,7 @@ cmd="${1:-up}"
 eg="${2:-warp}"
 
 export HOME=/root
+export TOR_SOCKS_PORT=9150 TOR_HTTP_PORT=8218 IPB_TOR_CTRL_PORT=9151
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export MTK_IPBOOST_HOME=/root/.config/mtk-ipboost
 export MTK_IPBOOST_STATE=/root/.local/share/mtk-ipboost

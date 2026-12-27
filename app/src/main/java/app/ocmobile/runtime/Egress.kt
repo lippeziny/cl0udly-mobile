@@ -75,6 +75,11 @@ object Egress {
     const val MAX_TRIES = 4
     const val FRONT_PORT = 41000
 
+    /** Private ports for this app's copy of the engine; Mobile TK owns 40000/40011/40012. */
+    private const val ENGINE_PORT = 40200
+    private const val ENGINE_SLOT_A = 40211
+    private const val ENGINE_SLOT_B = 40212
+
     private const val MTK_HOME = "/root/.config/mtk-ipboost"
     private const val OC_STATE = "/root/.config/opencode-infinite"
     private const val WG_DIR = "$OC_STATE/warp-wg"
@@ -139,8 +144,17 @@ object Egress {
     }
 
     /** Swaps the route for a brand-new exit IP (same preset). True when the front now uses a different exit. */
-    suspend fun rotate(chat: String = ""): Boolean = mutex.withLock {
-        withContext(Dispatchers.IO) { ensureLocked(rotate = true, chat = chat) }
+    suspend fun rotate(chat: String = ""): Boolean {
+        // A manual swap stops the server first so OpenCode drops any connection still pinned to the old exit.
+        val manual = chat.isBlank()
+        val rt = Graph.runtime.state.value
+        val wasRunning = manual && (rt is RuntimeState.Running || rt is RuntimeState.Starting)
+        if (wasRunning) { Graph.runtime.stopServer(); delay(1500) }
+        val ok = mutex.withLock {
+            withContext(Dispatchers.IO) { ensureLocked(rotate = true, chat = chat) }
+        }
+        if (wasRunning) Graph.runtime.startServer()
+        return ok
     }
 
     /** Saves the preset, brings it up and restarts the server so it picks up the proxy environment. */
@@ -202,7 +216,7 @@ object Egress {
         var ok = false
         var clean: Boolean? = null
         var failMsg = ""
-        var lastKey = keyOf(preset, before.ip)
+        var lastIp = before.ip.trim()
         for (attempt in 1..MAX_TRIES) {
             val doRotate = rotate || attempt > 1
             _state.update {
@@ -262,15 +276,15 @@ object Egress {
                 failMsg = "Gateway TLS failed through the new route"
                 continue
             }
-            val newKey = keyOf(preset, t.ip)
-            if (doRotate && lastKey.isNotBlank() && newKey == lastKey) {
-                addLog("$preset: exit is still $newKey — asking for another")
+            val newIp = t.ip.trim()
+            if (doRotate && lastIp.isNotBlank() && newIp == lastIp) {
+                addLog("$preset: exit is still $newIp — asking for another")
                 failMsg = "The exit IP did not change"
                 continue
             }
             candidates = listOf(hp)
             setRoute(t, backendLabel(preset, hp))
-            lastKey = newKey
+            lastIp = newIp
             addLog("route $preset via ${hp.first}:${hp.second}: ${t.ip} ${t.loc}${if (t.warp.isNotBlank()) " warp=${t.warp}" else ""}")
             ok = true
             _state.update { it.copy(phase = "verifying", busy = true) }
@@ -755,10 +769,11 @@ object Egress {
         if (!copyNative("libwgcf.so", "$BIN_DIR/wgcf")) ok = false
         if (!copyNative("libwireproxy.so", "$BIN_DIR/wireproxy")) ok = false
         if (!copyNative("liboc_switchboard.so", "$OC_STATE/bin/oc-switchboard")) ok = false
-        val cfg = Graph.paths.host("$OC_STATE/config.env")
-        if (!cfg.isFile || cfg.length() == 0L) {
-            writeGuestText("$OC_STATE/config.env", "PROXY_PORT=40000\nOC_EGRESS_DEFAULT=WARP\n")
-        }
+        // Dedicated loopback ports: Mobile TK (and any other copy of this engine) already uses 40000,
+        // 40011 and 40012 on the same device, so sharing them makes the front read another app's route.
+        writeGuestText("$OC_STATE/config.env", "PROXY_PORT=$ENGINE_PORT\nOC_EGRESS_DEFAULT=WARP\n")
+        writeGuestText("$WG_DIR/slot_a.port", "$ENGINE_SLOT_A\n")
+        writeGuestText("$WG_DIR/slot_b.port", "$ENGINE_SLOT_B\n")
         // carry over a WARP identity registered by the previous version
         val newProfile = Graph.paths.host("$WG_DIR/wgcf-profile.conf")
         val oldProfile = Graph.paths.host("/root/.config/cl0udly/egress/warp/wgcf-profile.conf")
@@ -858,17 +873,6 @@ object Egress {
         } finally {
             runCatching { conn?.disconnect() }
         }
-    }
-
-    private fun ip64(ip: String): String {
-        val s = ip.trim().lowercase()
-        return if (s.contains(':')) s.split(':').take(4).joinToString(":") else s
-    }
-
-    private fun keyOf(preset: String, ip: String): String {
-        val raw = ip.trim()
-        if (raw.isEmpty()) return ""
-        return if (preset == "warp") ip64(raw) else raw
     }
 
     private fun parseProxyUrl(url: String): Pair<String, Int>? {
