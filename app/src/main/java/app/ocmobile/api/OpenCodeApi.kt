@@ -392,7 +392,9 @@ class OpenCodeApi(private val prefs: Prefs) {
     }
 
     suspend fun agents(): List<AgentInfo> =
-        OcJson.decodeFromJsonElement(ListSerializer(AgentInfo.serializer()), call("GET", "/agent") ?: JsonArray(emptyList()))
+        // one agent with an unexpected field used to fail the whole list (and the pickers fell back to build/plan)
+        (call("GET", "/agent") as? JsonArray ?: JsonArray(emptyList()))
+            .mapNotNull { runCatching { OcJson.decodeFromJsonElement(AgentInfo.serializer(), it) }.getOrNull() }
 
     suspend fun commands(): List<NamedItem> =
         OcJson.decodeFromJsonElement(ListSerializer(NamedItem.serializer()), call("GET", "/command") ?: JsonArray(emptyList()))

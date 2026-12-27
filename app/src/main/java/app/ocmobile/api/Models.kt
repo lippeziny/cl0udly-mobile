@@ -16,6 +16,8 @@ import kotlinx.serialization.json.longOrNull
 val OcJson = Json {
     ignoreUnknownKeys = true
     explicitNulls = false
+    // opencode sends "hidden": null for agents with no hidden flag; without this the whole /agent list fails to decode
+    coerceInputValues = true
     isLenient = true
     encodeDefaults = false
 }
