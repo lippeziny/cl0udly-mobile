@@ -116,6 +116,56 @@ object Egress {
     private val logLock = Any()
     private val holderLock = Any()
     private var holder: Process? = null
+    private var cacheLoaded = false
+
+    /** Restores the last verified exit from prefs, so reopening the app does not rotate just to come up. */
+    private fun loadCache() {
+        if (cacheLoaded) return
+        cacheLoaded = true
+        val raw = runCatching { Graph.prefs.egressCache }.getOrDefault("")
+        if (raw.isBlank()) return
+        runCatching {
+            val o = org.json.JSONObject(raw)
+            val preset = o.optString("preset")
+            if (preset.isBlank() || preset != Graph.prefs.egressPreset) return
+            val host = o.optString("host")
+            val port = o.optInt("port", 0)
+            val ip = o.optString("ip")
+            if (ip.isBlank() || host.isBlank() || port <= 0) return
+            val clean = when (o.optString("clean")) { "true" -> true; "false" -> false; else -> null }
+            candidates = listOf(host to port)
+            _state.update {
+                it.copy(
+                    preset = preset, phase = "ready", ip = ip, warp = o.optString("warp"), loc = o.optString("loc"),
+                    backend = o.optString("backend"), clean = clean, busy = false,
+                    message = when (clean) { true -> "clean"; false -> "limit"; else -> "" },
+                )
+            }
+        }
+    }
+
+    /** Keeps the current verified exit on disk so the next app launch starts with the same IP. */
+    private fun saveCache() {
+        val st = _state.value
+        val hp = candidates.firstOrNull()
+        if (st.preset == "off" || st.ip.isBlank() || hp == null) { clearCache(); return }
+        runCatching {
+            val o = org.json.JSONObject()
+            o.put("preset", st.preset)
+            o.put("ip", st.ip)
+            o.put("warp", st.warp)
+            o.put("loc", st.loc)
+            o.put("backend", st.backend)
+            o.put("host", hp.first)
+            o.put("port", hp.second)
+            o.put("clean", when (st.clean) { true -> "true"; false -> "false"; else -> "" })
+            Graph.prefs.egressCache = o.toString()
+        }
+    }
+
+    private fun clearCache() {
+        runCatching { Graph.prefs.egressCache = "" }
+    }
 
     private data class Trace(val ip: String, val warp: String, val loc: String)
 
@@ -184,6 +234,7 @@ object Egress {
             _state.update { it.copy(phase = "error", preset = preset, busy = false, message = "Local proxy could not listen on 127.0.0.1:$FRONT_PORT", endedAt = System.currentTimeMillis()) }
             return false
         }
+        loadCache()
         val before = _state.value
         // Already verified on this preset: confirm the route still answers before trusting it.
         if (!rotate && before.preset == preset && before.phase == "ready") {
@@ -199,6 +250,7 @@ object Egress {
         }
         if (before.preset != preset) {
             stopBackendsLocked()
+            clearCache()
             _state.update { it.copy(preset = preset, ip = "", warp = "", loc = "", backend = "", clean = null) }
         }
         if (!prepareGuest()) {
@@ -309,6 +361,7 @@ object Egress {
             }
             if (clean != true) addLog("route ready: ${_state.value.ip} ${_state.value.loc}".trim())
             else addLog("clean IP ${_state.value.ip} ${_state.value.loc} ${_state.value.backend}".trim())
+            saveCache()
             return true
         }
         _state.update {
@@ -390,6 +443,7 @@ object Egress {
     private fun stopAllLocked() {
         stopBackendsLocked()
         stopFront()
+        clearCache()
         _state.update { it.copy(preset = "off", phase = "idle", ip = "", warp = "", loc = "", backend = "", message = "", busy = false) }
     }
 
