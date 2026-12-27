@@ -469,7 +469,7 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                                 modifier = Modifier.clip(Oc.round(8.dp)).clickable { nav.push(app.ocmobile.ui.Route.Mascot) }.padding(vertical = 4.dp),
                             )
                             retries[id]?.let { RetryCard(it, nav, onStop = { Graph.scope.launch { runCatching { Graph.chats.stop(id) } } }) }
-                            app.ocmobile.ui.components.EgressChatCard(id) { nav.push(Route.Egress) }
+                            app.ocmobile.ui.components.EgressChatCard(id) { nav.push(app.ocmobile.ui.Route.Egress) }
                             val stall = Graph.chats.stalled.collectAsState().value[id]
                             if (stall != null && !busy && !sendingNow) StallCard(stall, onAgain = {
                                 Graph.chats.stalled.value = Graph.chats.stalled.value - id

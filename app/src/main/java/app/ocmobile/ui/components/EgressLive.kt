@@ -103,7 +103,7 @@ fun EgressTopBar(onOpen: () -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 Txt(
                     egressLine(st), size = 13.sp, color = if (st.phase == "error") c.danger else c.text,
-                    weight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 280.dp),
+                    weight = FontWeight.Medium, maxLines = 1, modifier = Modifier.widthIn(max = 280.dp),
                 )
             }
         }

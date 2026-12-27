@@ -293,7 +293,7 @@ object Egress {
         val ip = _state.value.ip
         if (ip.isBlank()) return
         when (preset) {
-            "warp" -> runCatching { burnKey(File(Graph.paths.host(WARP_DIR)), ip64(ip)) }
+            "warp" -> runCatching { burnKey(Graph.paths.host(WARP_DIR), ip64(ip)) }
             "proxy" -> runCatching {
                 File(Graph.paths.host(EGRESS_ROOT), "proxy.ip").writeText("")
                 File(Graph.paths.host(EGRESS_ROOT), "proxy.backend").writeText("")
