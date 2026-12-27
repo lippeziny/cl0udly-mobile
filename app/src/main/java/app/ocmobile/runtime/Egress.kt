@@ -22,7 +22,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -81,6 +83,14 @@ object Egress {
         "188.114.97.1:2408", "188.114.96.1:2408", "188.114.99.1:2408", "188.114.98.1:2408",
         "162.159.195.1:2408", "162.159.192.1:2408", "engage.cloudflareclient.com:2408",
     )
+
+    /**
+     * proot's seccomp acceleration loses the accept4 exit stop on multi-thread tracees and injects -ENOSYS
+     * into wireproxy/tor ("function not implemented"), killing their listeners. Force ptrace-only for the
+     * egress helpers, like Mobile TK's mtk-debian.sh does. PROOT_NO_SECCOMP is read by proot itself, so it
+     * must go in the host environment, never in the guest env passed to `env -i`.
+     */
+    private val EGRESS_HOST_ENV = mapOf("PROOT_NO_SECCOMP" to "1")
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -347,30 +357,191 @@ object Egress {
         }
     }
 
+    private fun connectRoute(): Socket? {
+        for ((h, p) in candidates) {
+            val s = Socket()
+            try {
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress(h, p), 1500)
+                return s
+            } catch (_: Exception) {
+                runCatching { s.close() }
+            }
+        }
+        return null
+    }
+
+    private fun tunnel(client: Socket, up: Socket) {
+        client.tcpNoDelay = true
+        up.tcpNoDelay = true
+        val done = CountDownLatch(2)
+        Thread({ pipe(client, up, done) }, "egress-c2u").apply { isDaemon = true; start() }
+        Thread({ pipe(up, client, done) }, "egress-u2c").apply { isDaemon = true; start() }
+    }
+
     private fun handleClient(client: Socket) {
         var upstream: Socket? = null
         try {
-            for ((h, p) in candidates) {
-                val s = Socket()
-                try {
-                    s.tcpNoDelay = true
-                    s.connect(InetSocketAddress(h, p), 1500)
-                    upstream = s
-                    break
-                } catch (_: Exception) {
-                    runCatching { s.close() }
-                }
+            client.soTimeout = 5000
+            val input = client.getInputStream()
+            val first = input.read()
+            if (first < 0) { runCatching { client.close() }; return }
+            // Anything that does not start with an HTTP method is not a proxy request: relay it untouched.
+            if (first !in 'A'.code..'Z'.code) {
+                val up = connectRoute() ?: run { runCatching { client.close() }; return }
+                upstream = up
+                up.getOutputStream().write(first)
+                up.getOutputStream().flush()
+                tunnel(client, up)
+                return
             }
-            val up = upstream
-            if (up == null) { runCatching { client.close() }; return }
-            client.tcpNoDelay = true
-            val done = CountDownLatch(2)
-            Thread({ pipe(client, up, done) }, "egress-c2u").apply { isDaemon = true; start() }
-            Thread({ pipe(up, client, done) }, "egress-u2c").apply { isDaemon = true; start() }
+            val head = readRequestHead(input, first) ?: run { runCatching { client.close() }; return }
+            client.soTimeout = 0
+            val text = String(head, Charsets.ISO_8859_1)
+            val lines = text.split("\r\n")
+            val parts = lines[0].split(' ')
+            val method = parts.getOrNull(0).orEmpty()
+            val target = parts.getOrNull(1).orEmpty()
+            val version = parts.getOrNull(2).orEmpty().ifBlank { "HTTP/1.1" }
+            val local = localTarget(method, target, lines)
+            if (local != null) {
+                // Bun ignores NO_PROXY, so even 127.0.0.1 (MCP, tool bridge) and LAN/Tailscale peers get sent
+                // to the proxy. Keep those on the device and only route public Internet traffic through WARP.
+                val (host, port) = local
+                val direct = Socket()
+                try {
+                    direct.tcpNoDelay = true
+                    direct.connect(InetSocketAddress(host, port), 1500)
+                } catch (_: Exception) {
+                    runCatching { direct.close() }
+                    runCatching {
+                        client.getOutputStream().write(
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray()
+                        )
+                    }
+                    runCatching { client.close() }
+                    return
+                }
+                upstream = direct
+                if (method.equals("CONNECT", ignoreCase = true)) {
+                    client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                    client.getOutputStream().flush()
+                } else {
+                    val outHead = if (target.startsWith("/")) text else rewriteLocalRequest(text, target, method, version)
+                    direct.getOutputStream().write(outHead.toByteArray(Charsets.ISO_8859_1))
+                    direct.getOutputStream().flush()
+                }
+                tunnel(client, direct)
+                return
+            }
+            val up = connectRoute() ?: run { runCatching { client.close() }; return }
+            upstream = up
+            up.getOutputStream().write(head)
+            up.getOutputStream().flush()
+            tunnel(client, up)
         } catch (_: Exception) {
             runCatching { client.close() }
             runCatching { upstream?.close() }
         }
+    }
+
+    private fun readRequestHead(input: InputStream, first: Int): ByteArray? {
+        val out = ByteArrayOutputStream(1024)
+        out.write(first)
+        var tail = first and 0xff
+        while (out.size() < 16 * 1024) {
+            val b = input.read()
+            if (b < 0) return if (out.size() > 2) out.toByteArray() else null
+            out.write(b)
+            tail = (tail shl 8) or (b and 0xff)
+            if (tail == 0x0d0a0d0a) return out.toByteArray()
+        }
+        return out.toByteArray()
+    }
+
+    /** Returns host/port when the proxy request targets the device itself or the local network. */
+    private fun localTarget(method: String, target: String, lines: List<String>): Pair<String, Int>? {
+        if (method.equals("CONNECT", ignoreCase = true)) {
+            val hp = parseAuthority(target, 443) ?: return null
+            return if (isLocalTarget(hp.first)) hp else null
+        }
+        if (target.startsWith("http://") || target.startsWith("https://")) {
+            val afterScheme = target.substringAfter("://")
+            val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            val hp = parseAuthority(authority, if (target.startsWith("https://")) 443 else 80) ?: return null
+            return if (isLocalTarget(hp.first)) hp else null
+        }
+        if (target.startsWith("/")) {
+            val hostLine = lines.drop(1).firstOrNull { it.startsWith("Host:", ignoreCase = true) } ?: return null
+            val hp = parseAuthority(hostLine.substringAfter(':').trim(), 80) ?: return null
+            return if (isLocalTarget(hp.first)) hp else null
+        }
+        return null
+    }
+
+    private fun parseAuthority(auth: String, defaultPort: Int): Pair<String, Int>? {
+        val a = auth.trim()
+        if (a.isEmpty()) return null
+        if (a.startsWith("[")) {
+            val end = a.indexOf(']')
+            if (end <= 1) return null
+            val host = a.substring(1, end)
+            val port = if (end + 1 < a.length && a[end + 1] == ':') a.substring(end + 2).toIntOrNull() ?: return null else defaultPort
+            return if (port in 1..65535) host to port else null
+        }
+        val i = a.lastIndexOf(':')
+        if (i > 0 && a.indexOf(':') == i) {
+            val port = a.substring(i + 1).toIntOrNull() ?: return null
+            return if (port in 1..65535) a.substring(0, i) to port else null
+        }
+        return a to defaultPort
+    }
+
+    private fun isLocalTarget(raw: String): Boolean {
+        val h = raw.trim().trimStart('[').trimEnd(']').substringBefore('%').lowercase()
+        if (h.isEmpty()) return false
+        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true
+        val v4 = h.split('.')
+        if (v4.size == 4) {
+            val o = v4.map { it.toIntOrNull() ?: return false }
+            if (o.any { it !in 0..255 }) return false
+            if (o[0] == 127) return true
+            if (o[0] == 10) return true
+            if (o[0] == 192 && o[1] == 168) return true
+            if (o[0] == 172 && o[1] in 16..31) return true
+            if (o[0] == 169 && o[1] == 254) return true
+            if (o[0] == 100 && o[1] in 64..127) return true // Tailscale 100.64.0.0/10 and CGNAT
+            return false
+        }
+        if (h.contains(':')) {
+            if (h == "::1" || h == "::") return true
+            if (h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb")) return true
+            if (h.startsWith("fc") || h.startsWith("fd")) return true // ULA, includes Tailscale fd7a:
+            return false
+        }
+        return false
+    }
+
+    /** Rewrites an absolute-form proxy request to origin-form, dropping proxy-only headers. */
+    private fun rewriteLocalRequest(headText: String, target: String, method: String, version: String): String {
+        val afterScheme = target.substringAfter("://")
+        val slash = afterScheme.indexOf('/')
+        val q = afterScheme.indexOf('?')
+        val path = when {
+            slash >= 0 && (q < 0 || slash < q) -> afterScheme.substring(slash)
+            q >= 0 -> "/" + afterScheme.substring(q)
+            else -> "/"
+        }
+        val sb = StringBuilder()
+        sb.append(method).append(' ').append(path).append(' ').append(version).append("\r\n")
+        for (i in 1 until headText.split("\r\n").size) {
+            val line = headText.split("\r\n")[i]
+            if (line.isEmpty()) continue
+            if (line.startsWith("Proxy-Connection:", ignoreCase = true)) continue
+            sb.append(line).append("\r\n")
+        }
+        sb.append("\r\n")
+        return sb.toString()
     }
 
     private fun pipe(from: Socket, to: Socket, done: CountDownLatch) {
@@ -403,9 +574,45 @@ object Egress {
 
     private fun stopSlot(slot: String) {
         val p = slots.remove(slot)
+        val dir = Graph.paths.host(WARP_DIR)
+        val pidFile = File(dir, "wireproxy.$slot.pid")
+        killPidFile(pidFile, "wireproxy")
         if (p != null) {
             runCatching { p.destroy() }
             if (p.isAlive) runCatching { p.destroyForcibly() }
+        }
+        runCatching { pidFile.delete() }
+    }
+
+    /** Kills the process behind a pidfile after checking its cmdline, so a recycled pid is never touched. */
+    private fun killPidFile(pidFile: File, marker: String) {
+        val pid = runCatching { pidFile.readText().trim().toInt() }.getOrNull() ?: return
+        if (pid <= 0) return
+        val cmd = runCatching { File("/proc/$pid/cmdline").readBytes().toString(Charsets.ISO_8859_1) }.getOrNull() ?: return
+        if (!cmd.contains(marker)) return
+        runCatching { android.os.Process.sendSignal(pid, 9) }
+    }
+
+    private fun slotEnosys(dir: File, slot: String): Boolean =
+        runCatching { File(dir, "wireproxy.$slot.log").readText().contains("function not implemented") }.getOrDefault(false)
+
+    /** True when opencode.ai completes TLS through the proxy: trace alone can succeed on a dead exit. */
+    private fun gatewayOk(proxyHost: String, proxyPort: Int, timeoutMs: Int = 12_000): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://opencode.ai/")
+            val c = url.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, proxyPort))) as HttpURLConnection
+            conn = c
+            c.connectTimeout = timeoutMs
+            c.readTimeout = timeoutMs
+            c.instanceFollowRedirects = false
+            c.setRequestProperty("User-Agent", "Mozilla/5.0")
+            val code = c.responseCode
+            code in 200..299 || code in 300..399 || code == 401 || code == 403 || code == 404
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -520,7 +727,7 @@ object Egress {
             val proc = slots[cur]
             if (proc != null && proc.isAlive) {
                 val t = traceVia("127.0.0.1", slotPort(cur))
-                if (t != null && (t.warp == "on" || t.warp == "plus")) {
+                if (t != null && (t.warp == "on" || t.warp == "plus") && gatewayOk("127.0.0.1", slotPort(cur))) {
                     setActive(cur)
                     setRoute(t, "warp:$cur")
                     return true
@@ -532,7 +739,10 @@ object Egress {
 
     private suspend fun runGuestLogged(argv: List<String>, cwd: String, timeoutSec: Long): Int =
         runCatching {
-            Graph.runtime.runGuest(argv, cwd = cwd, timeoutSec = timeoutSec, log = true, onLine = { addLog("wgcf: $it") })
+            Graph.runtime.runGuest(
+                argv, cwd = cwd, timeoutSec = timeoutSec, log = true, hostEnv = EGRESS_HOST_ENV,
+                onLine = { addLog("wgcf: $it") },
+            )
         }.getOrElse { addLog("exec failed: ${it.message}"); -1 }
 
     private fun nextEndpoint(dir: File): String {
@@ -605,10 +815,17 @@ object Egress {
             val conf = File(dir, "wireproxy.$target.conf")
             val wrote = runCatching { conf.writeText(slotConfig(profileText, ep, slotPort(target))) }.isSuccess
             if (!wrote) { addLog("could not write the slot config"); continue }
+            val pidFile = File(dir, "wireproxy.$target.pid")
+            runCatching { pidFile.delete() }
+            // $$ is the shell pid, which exec hands to wireproxy, so the pidfile can kill the real tracee.
             val proc = runCatching {
                 Graph.runtime.startGuest(
-                    listOf("/usr/local/bin/wireproxy", "-c", "$WARP_DIR/wireproxy.$target.conf"),
+                    listOf(
+                        "/bin/sh", "-c",
+                        "echo \$\$ > $WARP_DIR/wireproxy.$target.pid; exec /usr/local/bin/wireproxy -c $WARP_DIR/wireproxy.$target.conf",
+                    ),
                     WARP_DIR, emptyMap(), File(dir, "wireproxy.$target.log"),
+                    hostEnv = EGRESS_HOST_ENV,
                 )
             }.getOrNull()
             if (proc == null) { addLog("try $tryNo via $ep: wireproxy would not start"); continue }
@@ -619,8 +836,18 @@ object Egress {
                 if (!proc.isAlive) break
                 val t = traceVia("127.0.0.1", slotPort(target), 4000)
                 if (t != null && (t.warp == "on" || t.warp == "plus")) { got = t; break }
+                if (slotEnosys(dir, target)) break
             }
-            if (got == null) { addLog("try $tryNo via $ep: no WARP route"); stopSlot(target); continue }
+            if (got == null) {
+                addLog(if (slotEnosys(dir, target)) "try $tryNo via $ep: proot accept4 ENOSYS" else "try $tryNo via $ep: no WARP route")
+                stopSlot(target)
+                continue
+            }
+            if (!gatewayOk("127.0.0.1", slotPort(target))) {
+                addLog("try $tryNo via $ep: opencode.ai TLS failed")
+                stopSlot(target)
+                continue
+            }
             val key = ip64(got.ip)
             if (oldKey != null && key == oldKey) { addLog("try $tryNo via $ep: same exit /64 $key"); stopSlot(target); continue }
             if (key in used) { addLog("try $tryNo via $ep: $key was burned"); stopSlot(target); continue }
@@ -710,7 +937,8 @@ object Egress {
             val rc = runCatching {
                 Graph.runtime.runGuest(
                     listOf("/bin/bash", "-lc", "apt-get update >/dev/null 2>&1 && apt-get install -y --no-install-recommends tor"),
-                    cwd = "/root", timeoutSec = 600, log = true, onLine = { addLog("apt: $it") },
+                    cwd = "/root", timeoutSec = 600, log = true, hostEnv = EGRESS_HOST_ENV,
+                    onLine = { addLog("apt: $it") },
                 )
             }.getOrElse { addLog("apt failed: ${it.message}"); -1 }
             if (!Graph.paths.host("/usr/bin/tor").isFile) { addLog("tor not installed (rc=$rc)"); return false }
@@ -733,12 +961,12 @@ object Egress {
             val proc = runCatching {
                 Graph.runtime.startGuest(
                     listOf(
-                        "/usr/bin/tor", "--SocksPort", "0",
-                        "--HTTPTunnelPort", "127.0.0.1:$TOR_PORT",
-                        "--DataDirectory", "$TOR_DIR/data",
-                        "--Log", "notice stdout",
+                        "/bin/sh", "-c",
+                        "echo \$\$ > $TOR_DIR/tor.pid; exec /usr/bin/tor --SocksPort 0" +
+                            " --HTTPTunnelPort 127.0.0.1:$TOR_PORT --DataDirectory $TOR_DIR/data --Log 'notice stdout'",
                     ),
                     "/root", emptyMap(), File(dir, "tor.log"),
+                    hostEnv = EGRESS_HOST_ENV,
                 )
             }.getOrNull()
             if (proc == null) { addLog("tor would not start"); continue }
@@ -765,6 +993,9 @@ object Egress {
     private fun stopTorLocked() {
         val p = torProcess
         torProcess = null
+        val pidFile = File(Graph.paths.host(TOR_DIR), "tor.pid")
+        killPidFile(pidFile, "/usr/bin/tor")
+        runCatching { pidFile.delete() }
         if (p != null) {
             runCatching { p.destroy() }
             if (p.isAlive) runCatching { p.destroyForcibly() }

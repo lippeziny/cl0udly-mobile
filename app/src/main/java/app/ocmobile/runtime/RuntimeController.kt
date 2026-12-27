@@ -606,9 +606,10 @@ class RuntimeController(
     }
 
     /** A long-running process inside Ubuntu (the updater's test server); the caller stops it. */
-    fun startGuest(argv: List<String>, cwd: String, extraEnv: Map<String, String>, logTo: File): Process {
+    fun startGuest(argv: List<String>, cwd: String, extraEnv: Map<String, String>, logTo: File, hostEnv: Map<String, String> = emptyMap()): Process {
         val pb = ProcessBuilder(proot.build(argv, cwd, extraEnv)).redirectErrorStream(true).redirectOutput(logTo)
         pb.environment().putAll(proot.env())
+        if (hostEnv.isNotEmpty()) pb.environment().putAll(hostEnv)
         return pb.start()
     }
 
@@ -620,10 +621,13 @@ class RuntimeController(
         extraEnv: Map<String, String> = emptyMap(),
         /** false for the Terminal screen: what you type there is yours, not the server's log. */
         log: Boolean = true,
+        /** Extra variables for proot itself (not the guest): e.g. PROOT_NO_SECCOMP. */
+        hostEnv: Map<String, String> = emptyMap(),
         onLine: (String) -> Unit = {},
     ): Int = withContext(Dispatchers.IO) {
         val pb = ProcessBuilder(proot.build(argv, cwd, extraEnv)).redirectErrorStream(true)
         pb.environment().putAll(proot.env())
+        if (hostEnv.isNotEmpty()) pb.environment().putAll(hostEnv)
         val p = pb.start()
         val rd = launch { runCatching { p.inputStream.bufferedReader().forEachLine { onLine(it); if (log) logLine(it) } } }
         val done = try { runInterruptible { p.waitFor(timeoutSec, TimeUnit.SECONDS) } } finally { if (p.isAlive) p.destroyForcibly() }
