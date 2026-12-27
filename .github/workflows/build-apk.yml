@@ -4,15 +4,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-  release:
-    types: [published]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: apk-cl0udly-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'release' }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -30,7 +28,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
 
       - name: Configure signing key
-        id: signing
         env:
           KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 || secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
@@ -54,16 +51,11 @@ jobs:
           ./gradlew --no-daemon --stacktrace :app:assembleRelease
 
       - name: Stage APK
-        id: stage
         run: |
           set -euo pipefail
+          version=$(tr -d '[:space:]' < version.txt)
           mkdir -p dist
-          version=$(grep -hoE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)"/\1/') || true
-          version="${version:-0.0.3 beta-4}"
-          slug="${version// /-}"
-          cp app/build/outputs/apk/release/app-release.apk "dist/cl0udly-mobile-v${slug}.apk"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "slug=$slug" >> "$GITHUB_OUTPUT"
+          cp app/build/outputs/apk/release/app-release.apk "dist/cl0udly-mobile-v${version}.apk"
           ls -lh dist/
 
       - name: Upload APK artifact
@@ -73,19 +65,3 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 30
-
-      - name: Publish APK to versioned Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.stage.outputs.slug }}
-          name: cl0udly mobile v${{ steps.stage.outputs.version }}
-          prerelease: true
-          make_latest: true
-          files: dist/*.apk
-          fail_on_unmatched_files: true
-          body: |
-            APK Android do cl0udly mobile (base v0.0.5 beta-1 do upstream) + funções do fork:
-            - rotação de IP (WARP/proxy/Tor) para modelos grátis (Settings → New IP)
-            - agente Jailbreak (ANON) do Mobile TK
-            - correções: agente alterna entre todos (Jailbreak incluído), servidor não reinicia enquanto espera o modelo
-            Versão: `${{ steps.stage.outputs.version }}` · Commit: `${{ github.sha }}` · Build: `#${{ github.run_number }}`

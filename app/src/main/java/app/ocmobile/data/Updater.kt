@@ -31,11 +31,11 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Updates from GitHub releases: every few hours it checks mistqkw/cl0udly-mobile,
+ * Updates from GitHub releases: every few hours it checks this fork's releases,
  * compares the version with the installed one, downloads the APK on "Install" and hands it to the system installer.
  */
 object Updater {
-    const val REPO = "mistqkw/cl0udly-mobile"
+    const val REPO = "lippeziny/cl0udly-mobile-fix-opencode-key"
     private const val EVERY_MS = 60 * 60 * 1000L
 
     data class Release(val tag: String, val name: String, val notes: String, val apkUrl: String, val size: Long, val page: String)

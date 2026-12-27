@@ -2,8 +2,7 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  # releases are cut by release-please (.github/workflows/release-please.yml); this stays as a manual path
   workflow_dispatch:
     inputs:
       tag:

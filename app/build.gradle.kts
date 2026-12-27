@@ -4,6 +4,10 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// the version lives in version.txt: release-please bumps it in the release PR, the APK and the app read it here
+val appVersion = rootProject.file("version.txt").readText().trim()
+val versionBits = appVersion.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+
 android {
     namespace = "app.ocmobile"
     compileSdk = 37
@@ -15,8 +19,9 @@ android {
         // and with targetSdk >= 29 Android forbids exec from app_data_file (same as Termux).
         // The APK is distributed as a file, not through Play.
         targetSdk = 28
-        versionCode = 24
-        versionName = "0.0.5 beta-1 anon"
+        // above the old hand-picked codes (24 and lower) and rising with the version: 0.0.6 -> 100006
+        versionCode = 100_000 + versionBits.getOrElse(0) { 0 } * 10_000 + versionBits.getOrElse(1) { 0 } * 100 + versionBits.getOrElse(2) { 0 }
+        versionName = appVersion
         // -Pabi=armeabi-v7a: a build for 32-bit phones without proot, it only connects to a computer
         ndk { abiFilters += (findProperty("abi") as String? ?: "arm64-v8a") }
         buildConfigField("boolean", "DEMO", "false")
