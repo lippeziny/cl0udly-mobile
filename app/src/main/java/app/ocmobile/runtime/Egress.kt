@@ -660,7 +660,7 @@ object Egress {
         }.onFailure { addLog("runner failed to start: ${it.message}") }.getOrNull()
         if (p == null) { addLog("egress holder did not start"); return@synchronized false }
         holder = p
-        addLog("egress holder started (pid ${runCatching { p.pid() }.getOrDefault(0)})")
+        addLog("egress holder started")
         true
     }
 
