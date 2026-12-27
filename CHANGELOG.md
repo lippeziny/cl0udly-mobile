@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.9](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.8...v0.0.9) (2026-12-27)
+
+
+### Bug Fixes
+
+* **server:** keep the server alive in background and stop false restarts ([8f78f66](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/8f78f66d221e612bf5b2a7263c7de84fe3df446f))
+
 ## [0.0.8](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.7...v0.0.8) (2026-12-27)
 
 
