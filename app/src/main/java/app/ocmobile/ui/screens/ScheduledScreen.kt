@@ -89,10 +89,24 @@ fun ScheduledScreen(nav: Nav, onMenu: () -> Unit) {
             }
             Txt("At its time a task starts the server by itself. If it can't run, a notification says so.", Modifier.padding(horizontal = 24.dp).padding(bottom = 100.dp), size = 13.sp, color = c.textDim)
         }
-        Pill("New task", { creating = true }, Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 24.dp), icon = Ic.Plus)
+        Row(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 24.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Pill("Ask AI", { askAi(null) }, filled = false, icon = Ic.Sparkle)
+            Pill("New task", { creating = true }, icon = Ic.Plus)
+        }
     }
     if (creating) TaskSheet(null) { creating = false }
     edit?.let { t -> TaskSheet(t) { edit = null } }
+}
+
+/** Opens a new chat with the agent to design a task together: the agent creates or updates it with the scheduling tools. */
+private fun askAi(task: ScheduledTask?) {
+    val text = if (task == null)
+        "I want to schedule a task. Ask me what it should do and when, work out with me how it will run at the scheduled time, then create it with the scheduling tool (read the scheduled-tasks skill first)."
+    else
+        "I want to change my scheduled task \"${task.title}\": ${task.prompt} (%02d:%02d, %s). Ask me what to change, work out the details with me, then update it with the scheduling tool (read the scheduled-tasks skill first)."
+            .format(task.hour, task.minute, task.repeat)
+    app.ocmobile.data.ShareInbox.pending.value = app.ocmobile.data.ShareInbox.Shared(text, emptyList())
+    Graph.chats.openRequest.value = "route:home"
 }
 
 @Composable
@@ -133,7 +147,10 @@ private fun TaskSheet(task: ScheduledTask?, onDismiss: () -> Unit) {
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                if (task != null) SmallButton("Delete", { Scheduler.remove(ctx, task.id); onDismiss() }, danger = true)
+                if (task != null) {
+                    SmallButton("Delete", { Scheduler.remove(ctx, task.id); onDismiss() }, danger = true)
+                    SmallButton("Ask AI", { askAi(task); onDismiss() })
+                }
                 Spacer(Modifier.weight(1f))
                 SmallButton("Save", {
                     if (prompt.isBlank()) return@SmallButton

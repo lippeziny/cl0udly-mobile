@@ -28,6 +28,18 @@ class Prefs(ctx: Context) {
             val gone = listOf("chat_background", "chat_bg_dim", "quick_on", "quick_phrases", "reflect_period", "reflect_offered", "mascot_haptics") // i18n-ignore
             sp.edit().apply { gone.forEach { remove(it) } }.putBoolean("trimmed_2026_12b", true).apply()
         }
+        // the side menu now also offers Scheduled tasks: the short default without it was never a choice
+        if (!sp.getBoolean("menu_2026_12_scheduled", false)) runCatching {
+            val was = sp.getString("drawer_sections", null)?.split(',')?.filter { it.isNotBlank() }?.toSet()
+            if (was == null || was == setOf("devices", "memory", "mascot")) sp.edit().remove("drawer_sections").apply()
+            sp.edit().putBoolean("menu_2026_12_scheduled", true).apply()
+        }
+        // WARP on from the start so a free limit swaps the exit IP by itself; an explicit Off chosen later stays
+        if (!sp.getBoolean("egress_warp_2026_12", false)) runCatching {
+            val set = sp.getString("egress_preset", null)
+            if (set == null || set == "off") sp.edit().putString("egress_preset", "warp").apply()
+            sp.edit().putBoolean("egress_warp_2026_12", true).apply()
+        }
     }
 
     private fun str(key: String, def: String) = object : ReadWriteProperty<Any?, String> {
@@ -59,7 +71,7 @@ class Prefs(ctx: Context) {
     }
 
     // Side menu: its sections in order (hidden ones are left out), then what the chat list shows
-    var drawerSections by str("drawer_sections", "devices,memory,mascot")
+    var drawerSections by str("drawer_sections", "scheduled,devices,memory,mascot")
     // the last 12, then "Show more" under them, like the Claude app
     var drawerRecent by str("drawer_recent", "12")
     var drawerByDay by bool("drawer_by_day", true)
@@ -359,7 +371,7 @@ class Prefs(ctx: Context) {
     val hasModel get() = providerId.isNotBlank() && modelId.isNotBlank()
 
     /** Exit route for the server's traffic: "off", "warp", "proxy" or "tor". */
-    var egressPreset by str("egress_preset", "off")
+    var egressPreset by str("egress_preset", "warp")
 
     /** Swap the exit IP by itself when a free model hits its limit. */
     var egressAuto by bool("egress_auto", true)

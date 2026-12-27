@@ -348,6 +348,20 @@ object PhoneBridge {
             },
             Tool(AppControl.SHOW, "Show a setting in the chat", "Show the user one of cl0udly's settings with its live switch, or a button to one of its screens, right in the chat. For \"where is…\" and \"how do I turn on…\".",
                 schema(listOf("what"), "what" to ("string" to "The setting's id or the screen's name"))) { a -> AppControl.show(a.s("what") ?: error("what is required")) },
+            Tool("schedule_task", "Schedule a task", "Create or update a scheduled task on the phone: at the chosen time cl0udly starts by itself, opens a new chat (in directory) and sends prompt to the agent. Use this whenever the user asks to run something later, every day or every week, or to change an existing scheduled task. Work out the prompt with the user first so the run knows exactly what to do. Pass id to change an existing task; use hour+minute or in_minutes; day for weekly uses Calendar.DAY_OF_WEEK (1 = Sunday … 7 = Saturday).",
+                schema(listOf("prompt"), "prompt" to ("string" to "Message to send when the task runs: complete instructions for that future run"),
+                    "hour" to ("integer" to "Hour of the day, 0-23 (with minute)"), "minute" to ("integer" to "Minute of the hour, 0-59"),
+                    "in_minutes" to ("integer" to "Run this many minutes from now instead of hour/minute (1-1440)"),
+                    "repeat" to ("string" to "once (default), daily or weekly"), "day" to ("integer" to "For weekly: day of week, 1 = Sunday … 7 = Saturday"),
+                    "title" to ("string" to "Short name (default: start of the prompt)"),
+                    "directory" to ("string" to "Absolute folder for the chat opened by the task (default /root/chats)"),
+                    "id" to ("string" to "Existing task id to update instead of creating a new one"))) { a -> scheduleTask(a) },
+            Tool("list_scheduled_tasks", "List scheduled tasks", "List the phone's scheduled tasks: id, title, time, repeat/day, whether enabled, next time it runs, folder and prompt. Call it before changing or cancelling one when you don't know its id.", schema()) {
+                val list = Scheduler.tasks.value
+                if (list.isEmpty()) "No scheduled tasks." else list.joinToString("\n") { describeTask(it) }
+            },
+            Tool("cancel_scheduled_task", "Cancel a scheduled task", "Remove a scheduled task by id (or by its title). It stops running.",
+                schema(emptyList(), "id" to ("string" to "Task id, from list_scheduled_tasks or schedule_task"), "title" to ("string" to "Task title or part of it, when you don't have the id"))) { a -> cancelTask(a) },
         )
     }
 
@@ -357,6 +371,90 @@ object PhoneBridge {
     fun enabledTools(): List<Tool> {
         val off = Graph.prefs.phoneToolsOff.split(',').filter { it.isNotBlank() }.toSet()
         return all.filter { it.name !in off }
+    }
+
+    // ---------- scheduled tasks ----------
+
+    private val weekDayNames = arrayOf("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+    private fun dayLabel(day: Int): String = weekDayNames.getOrElse(day - 1) { "day $day" }
+
+    private fun describeTask(t: ScheduledTask): String {
+        val time = String.format(Locale.US, "%02d:%02d", t.hour, t.minute)
+        val whenPart = when {
+            t.repeat == "weekly" -> "weekly on ${dayLabel(t.day)} at $time"
+            t.repeat == "daily" -> "daily at $time"
+            else -> "once at $time"
+        }
+        val next = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(Scheduler.nextTime(t)))
+        val enabled = if (t.enabled) "enabled" else "disabled"
+        return "${t.id} | ${t.title} | $whenPart | next: $next | $enabled | dir: ${t.directory}\nprompt: ${t.prompt}"
+    }
+
+    private suspend fun scheduleTask(a: JsonObject): String {
+        val prompt = a.s("prompt")?.trim().orEmpty()
+        if (prompt.isEmpty()) error("prompt is required")
+        val id = a.s("id")?.trim().orEmpty()
+        val existing = if (id.isNotEmpty()) Scheduler.tasks.value.firstOrNull { it.id == id } ?: error("No scheduled task with id $id") else null
+
+        val repeat = (a.s("repeat") ?: existing?.repeat ?: "once").lowercase().let {
+            if (it !in setOf("once", "daily", "weekly")) error("repeat must be once, daily or weekly") else it
+        }
+        val now = Calendar.getInstance()
+        val inMinutes = a.i("in_minutes")
+        var hour = a.i("hour") ?: existing?.hour ?: error("hour is required (0-23), or use in_minutes")
+        var minute = a.i("minute") ?: existing?.minute ?: if (inMinutes != null) 0 else error("minute is required (0-59), or use in_minutes")
+        if (inMinutes != null) {
+            if (inMinutes !in 1..1440) error("in_minutes must be between 1 and 1440")
+            val target = Calendar.getInstance().apply { add(Calendar.MINUTE, inMinutes) }
+            hour = target.get(Calendar.HOUR_OF_DAY)
+            minute = target.get(Calendar.MINUTE)
+        }
+        if (hour !in 0..23) error("hour must be 0-23")
+        if (minute !in 0..59) error("minute must be 0-59")
+        var day = a.i("day") ?: existing?.day ?: 0
+        if (repeat == "weekly") {
+            if (day == 0 && inMinutes != null) day = Calendar.getInstance().apply { add(Calendar.MINUTE, inMinutes) }.get(Calendar.DAY_OF_WEEK)
+            if (day == 0) day = now.get(Calendar.DAY_OF_WEEK)
+            if (day !in 1..7) error("day must be 1 (Sunday) to 7 (Saturday)")
+        } else day = 0
+
+        // an "in N minutes" task that is due once needs its exact target kept even across midnight
+        val directory = a.s("directory")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: existing?.directory
+            ?: CHAT_DIR
+        val title = a.s("title")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: existing?.title
+            ?: prompt.take(30)
+        val task = ScheduledTask(
+            id = existing?.id ?: "t" + System.currentTimeMillis().toString(36) + java.util.UUID.randomUUID().toString().take(4),
+            title = title,
+            prompt = prompt,
+            directory = directory,
+            hour = hour,
+            minute = minute,
+            repeat = repeat,
+            enabled = existing?.enabled ?: true,
+            lastRun = existing?.lastRun ?: 0,
+            day = day,
+        )
+        Scheduler.upsert(ctx, task)
+        return (if (existing != null) "Updated scheduled task. " else "Scheduled task created. ") + describeTask(task)
+    }
+
+    private fun cancelTask(a: JsonObject): String {
+        val id = a.s("id")?.trim().orEmpty()
+        val title = a.s("title")?.trim().orEmpty()
+        if (id.isEmpty() && title.isEmpty()) error("id or title is required")
+        val list = Scheduler.tasks.value
+        val match = when {
+            id.isNotEmpty() -> list.filter { it.id == id }
+            else -> list.filter { it.title.contains(title, ignoreCase = true) }
+        }
+        if (match.isEmpty()) error("No scheduled task matched")
+        if (match.size > 1) error("More than one task matched: " + match.joinToString(", ") { "${it.id} (${it.title})" } + ". Pass the id.")
+        val t = match.first()
+        Scheduler.remove(ctx, t.id)
+        return "Cancelled scheduled task: ${t.title} (${t.id})"
     }
 
     // ---------- implementations ----------

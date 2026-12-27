@@ -834,65 +834,102 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         if (!said) hop(id)
     }
 
-    /** Exit-IP rotation from opencode-infinite: one rotation at a time, three per chat message, a burst cap. */
-    private val rotating = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Exit-IP rotation from opencode-infinite: three per chat message and a burst cap, never two rotations at once. */
     private val rotateTried = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val rotateTimes = java.util.concurrent.ConcurrentLinkedDeque<Long>()
+    /** Chats stopped by a free limit, waiting for the next exit IP: every one of them goes again when it exists. */
+    private val limitWaiting = LinkedHashSet<String>()
+    private val limitRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
      * A free model hit its limit: when the exit route is on (Settings → New IP) the route is swapped for a fresh
-     * exit IP and the message is sent again on the same model, so a used-up daily allowance does not end the work.
-     * False when rotation is off, spent for this message, or the model choice is not a free OpenCode one: the
-     * caller then hops to another free model as before.
+     * exit IP and **every** chat that stopped on the limit is sent again once the new IP is configured, not only
+     * the chat that raised the limit. A limit raised while the rotation runs joins the same queue.
+     * False when rotation is off, spent for this message, or the model is not a free OpenCode one: the caller then
+     * hops to another free model as before.
      */
     private fun rotateAndRetry(id: String): Boolean {
         if (prefs.egressPreset == "off" || !prefs.egressAuto) return false
         val cur = prefs.providerId + "/" + prefs.modelId
         if (prefs.providerId != "opencode" || Team.cost(cur) != "free") return false
         if (all.value[id]?.parentID?.isNotBlank() == true || MegaSearch.isMega(id)) return false
-        if (!rotating.compareAndSet(false, true)) return true
         val n = rotateTried[id] ?: 0
-        if (n >= 3) { rotating.set(false); return false }
+        if (n >= 3) return false
         val now = System.currentTimeMillis()
         while (true) {
             val t = rotateTimes.peekFirst() ?: break
             if (now - t > 10 * 60_000L) rotateTimes.pollFirst() else break
         }
-        if (rotateTimes.size >= 12) { rotating.set(false); return false }
+        if (rotateTimes.size >= 12) return false
         rotateTried[id] = n + 1
-        switching = true
-        Graph.scope.launch {
-            var fellBack = false
-            try {
-                val ok = Egress.rotate()
-                if (!ok) {
-                    toasts.tryEmit("Could not get a new IP, trying another model")
-                    fellBack = true
-                    return@launch
+        var start = false
+        synchronized(limitWaiting) {
+            limitWaiting.add(id)
+            if (!limitRunning.get()) { limitRunning.set(true); start = true }
+        }
+        if (start) {
+            switching = true
+            Graph.scope.launch {
+                var fellBack = false
+                try {
+                    val ok = Egress.rotate()
+                    if (!ok) {
+                        toasts.tryEmit("Could not get a new IP, trying another model")
+                        fellBack = true
+                        return@launch
+                    }
+                    rotateTimes.addLast(System.currentTimeMillis())
+                    val ip = Egress.state.value.ip
+                    toasts.tryEmit(if (ip.isNotBlank()) "New IP $ip — trying again" else "New IP — trying again")
+                    while (true) {
+                        val ids = synchronized(limitWaiting) {
+                            if (limitWaiting.isEmpty()) { limitRunning.set(false); emptyList() }
+                            else { val l = limitWaiting.toList(); limitWaiting.clear(); l }
+                        }
+                        if (ids.isEmpty()) break
+                        ids.forEach { waiting ->
+                            runCatching { resumeOnNewIp(waiting) }
+                                .onFailure { toasts.tryEmit(it.message ?: "Could not retry after the new IP") }
+                        }
+                    }
+                } catch (e: Exception) {
+                    toasts.tryEmit(e.message ?: "Could not rotate the IP")
+                } finally {
+                    switching = false
+                    if (fellBack) {
+                        val ids = synchronized(limitWaiting) {
+                            limitRunning.set(false)
+                            limitWaiting.toList().also { limitWaiting.clear() }
+                        }
+                        ids.firstOrNull()?.let { hop(it) }
+                    } else {
+                        synchronized(limitWaiting) {
+                            if (limitWaiting.isNotEmpty()) limitWaiting.clear()
+                            limitRunning.set(false)
+                        }
+                    }
                 }
-                rotateTimes.addLast(System.currentTimeMillis())
-                val ip = Egress.state.value.ip
-                toasts.tryEmit(if (ip.isNotBlank()) "New IP $ip — trying again" else "New IP — trying again")
-                val list = chats[id]?.messages ?: return@launch
-                val at = list.indexOfLast { it.info.isUser }
-                val last = list.getOrNull(at) ?: return@launch
-                // the chat still runs on a model you have already switched away from: your choice wins
-                last.info.modelName?.let { if (it != prefs.modelId) return@launch }
-                val text = last.parts.filter { it.type == "text" && it.raw.str("synthetic") != "true" }.joinToString("\n") { it.text }
-                val worked = list.drop(at + 1).any { m -> m.parts.any { it.type == "tool" || it.type == "text" && it.text.isNotBlank() } }
-                if (worked || text.isBlank()) {
-                    abortAndWait(id, session(id)?.directory)
-                    send(Graph.app, id, I18n.t("Continue from where you stopped."), emptyList(), internal = true)
-                } else edit(Graph.app, id, last, text, emptyList(), internal = true)
-            } catch (e: Exception) {
-                toasts.tryEmit(e.message ?: "Could not rotate the IP")
-            } finally {
-                switching = false
-                rotating.set(false)
-                if (fellBack) hop(id)
             }
         }
         return true
+    }
+
+    /** Sends the last user message again (or continues the work) in one chat that stopped on a free limit. */
+    private suspend fun resumeOnNewIp(id: String) {
+        val dir = session(id)?.directory
+        val list = chats[id]?.messages?.takeIf { it.isNotEmpty() } ?: runCatching {
+            api.messages(id, dir, 300).map { mw -> ChatMessage(mw.info.id, mw.info).apply { parts.addAll(mw.parts) } }
+        }.getOrNull() ?: return
+        val at = list.indexOfLast { it.info.isUser }
+        val last = list.getOrNull(at) ?: return
+        // the chat still runs on a model you have already switched away from: your choice wins
+        last.info.modelName?.let { if (it != prefs.modelId) return }
+        val text = last.parts.filter { it.type == "text" && it.raw.str("synthetic") != "true" }.joinToString("\n") { it.text }
+        val worked = list.drop(at + 1).any { m -> m.parts.any { it.type == "tool" || it.type == "text" && it.text.isNotBlank() } }
+        if (worked || text.isBlank()) {
+            abortAndWait(id, dir)
+            send(Graph.app, id, I18n.t("Continue from where you stopped."), emptyList(), internal = true)
+        } else edit(Graph.app, id, last, text, emptyList(), internal = true)
     }
 
     /**

@@ -54,6 +54,18 @@ You have a persistent memory: plain markdown files in $MEMORY_DIR. It survives b
         }.trim()
     }
 
+    /** Always in AGENTS.md: scheduled tasks are real phone tools, so the agent can schedule from any chat. */
+    val schedulingPrompt = """
+# Scheduled tasks
+
+You can schedule work to run later on this phone from any chat with the phone tools: `phone_schedule_task`
+(create or update: prompt, hour/minute or in_minutes, repeat once/daily/weekly, day, title, directory),
+`phone_list_scheduled_tasks` and `phone_cancel_scheduled_task`. A scheduled run starts cl0udly by itself and
+opens a new chat with the prompt you write, so make that prompt complete instructions for the future run.
+When the user asks to schedule something, settle what and when with them and create it. For details, load the
+`scheduled-tasks` skill.
+""".trim()
+
     /** Always in AGENTS.md: how to hand the user a file and where their attachments are. */
     val filesPrompt = """
 # Files and the user
@@ -148,7 +160,7 @@ The user talks to you from a phone app. It cannot see your terminal or your disk
             Graph.paths.host("/root/outbox").mkdirs()
             runCatching { Skills.seedBuiltin() }
             // memory itself goes with each request (systemBlock), so it can be off for a single chat
-            val body = listOfNotNull(filesPrompt, Skills.prompt, GitHub.prompt).joinToString("\n\n")
+            val body = listOfNotNull(filesPrompt, schedulingPrompt, Skills.prompt, GitHub.prompt).joinToString("\n\n")
             val block = "$START\n$body\n$END"
             val text = listOf(without, block).filter { it.isNotEmpty() }.joinToString("\n\n")
             if (text != old.trim()) f.writeText(text + "\n")
