@@ -1,0 +1,19 @@
+# mtk-ipboost :: fontes de lista de proxies HTTP (uma por linha, # comenta)
+# Cada linha pode ser URL ou caminho de arquivo local. Qualquer formato serve:
+# texto ip:port, protocolo://ip:port ou JSON com "ip" e "port".
+# O download passa por cache (IPB_PROXY_LIST_CACHE) e a fonte que falhar e'
+# ignorada; a lista boa do cache continua valendo.
+
+# lista principal do proprio app (protocolipport em texto)
+https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text
+
+# geonode (JSON: "ip":"..." ... "port":"...")
+https://proxylist.geonode.com/api/proxy-list?limit=200&page=1&sort_by=lastChecked&sort_type=desc&protocols=http%2Chttps
+
+# repositorios publicos de lista HTTP
+https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt
+https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt
+https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt
+https://vakhov.github.io/fresh-proxy-list/http.txt
+https://openproxylist.xyz/http.txt
+https://www.proxy-list.download/api/v1/get?type=http

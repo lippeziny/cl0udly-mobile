@@ -1,0 +1,369 @@
+#!/bin/bash
+# warp-cli do Mobile TK: implementa a interface que o opencode-infinite.sh
+# espera (registration show/new/delete, mode, proxy port, connect, disconnect,
+# status) usando wgcf + oc-switchboard + dois slots de wireproxy.
+#
+# Diferenças em relação ao shim antigo:
+#  - status faz uma checagem REAL do serviço (trace via porta pública precisa
+#    responder warp=on/plus), não confia só no pid. Um listener morto por
+#    ENOSYS do proot deixa de ser reportado como "Connected".
+#  - connect detecta "function not implemented" (accept4 ENOSYS) no log do
+#    slot, descarta o slot e tenta o próximo endpoint.
+#  - connect confirma que o switchboard está encaminhando na porta pública;
+#    se não, reinicia o front e, em último caso, faz rollback para o slot bom.
+#  - disconnect limpa processos órfãos de wireproxy/switchboard do stack.
+#  - proxy port só mexe no front quando a porta realmente muda.
+#
+# A porta pública (proxy.port) pertence ao oc-switchboard; cada slot de
+# wireproxy escuta na sua própria porta (slot_a.port/slot_b.port).
+set -u
+base="$HOME/.config/opencode-infinite/warp-wg"
+sb="$HOME/.config/opencode-infinite/bin/oc-switchboard"
+wgcf_bin="$HOME/.local/bin/wgcf"
+wp_bin="$HOME/.local/bin/wireproxy"
+prof="$base/wgcf-profile.conf"
+backup_prof="$base/wgcf-profile.prev"
+backup_acc="$base/wgcf-account.prev"
+port_file="$base/proxy.port"
+cur_file="$base/backend.cur"
+front_pid="$base/switchboard.pid"
+front_log="$base/switchboard.log"
+valid_file="$base/validated"
+mkdir -p "$base"
+args=()
+for a in "$@"; do [ "$a" = "--accept-tos" ] || args+=("$a"); done
+cmd="${args[0]:-status}"
+sub="${args[1]:-}"
+pub="$(cat "$port_file" 2>/dev/null || echo 40000)"
+case "$pub" in ''|*[!0-9]*) pub=40000 ;; esac
+port_a=$(cat "$base/slot_a.port" 2>/dev/null || echo 40011)
+port_b=$(cat "$base/slot_b.port" 2>/dev/null || echo 40012)
+case "$port_a" in ''|*[!0-9]*) port_a=40011 ;; esac
+case "$port_b" in ''|*[!0-9]*) port_b=40012 ;; esac
+slot_port(){ [ "$1" = b ] && echo "$port_b" || echo "$port_a"; }
+slot_conf(){ echo "$base/wireproxy.$1.conf"; }
+slot_pidf(){ echo "$base/wireproxy.$1.pid"; }
+slot_log(){ echo "$base/wireproxy.$1.log"; }
+cur_slot(){ local s; s=$(cat "$cur_file" 2>/dev/null); case "$s" in a|b) echo "$s";; *) echo "";; esac; }
+other_slot(){ [ "$1" = a ] && echo b || echo a; }
+
+used_file="$base/used64"
+used_add(){ # used_add <key>: lembra por 24h um /64 que já respondeu limite
+  local now tmp
+  now=$(date +%s)
+  printf '%s %s\n' "$now" "$1" >> "$used_file"
+  tmp="$used_file.tmp"
+  awk -v now="$now" '$1 ~ /^[0-9]+$/ && now - $1 < 86400' "$used_file" > "$tmp" 2>/dev/null && mv -f "$tmp" "$used_file"
+  return 0
+}
+used_has(){ # used_has <key>: 0 quando aquele /64 respondeu limite nas últimas 24h
+  local now t k
+  now=$(date +%s); [ -s "$used_file" ] || return 1
+  while read -r t k; do
+    [[ $t =~ ^[0-9]+$ ]] || continue
+    [ $(( now - t )) -lt 86400 ] || continue
+    [ "$k" = "$1" ] && return 0
+  done < "$used_file"
+  return 1
+}
+
+ep_file="$base/endpoints.conf"
+ep_idx_file="$base/endpoint.idx"
+[ -s "$ep_file" ] || cat > "$ep_file" <<'EPLIST'
+188.114.97.1:2408
+188.114.96.1:2408
+188.114.99.1:2408
+188.114.98.1:2408
+162.159.195.1:2408
+162.159.192.1:2408
+engage.cloudflareclient.com:2408
+EPLIST
+next_endpoint(){
+  local i ep n=0
+  local -a list=()
+  while IFS= read -r ep; do
+    ep=${ep%%#*}; ep=$(printf '%s' "$ep" | tr -d '[:space:]')
+    [ -n "$ep" ] && list+=("$ep")
+  done < "$ep_file"
+  n=${#list[@]}; [ "$n" -gt 0 ] || return 1
+  i=$(cat "$ep_idx_file" 2>/dev/null); [[ $i =~ ^[0-9]+$ ]] || i=0
+  printf '%s\n' $(( (i + 1) % n )) > "$ep_idx_file"
+  printf '%s' "${list[$((i % n))]}"
+}
+set_endpoint(){ sed -i "s|^Endpoint[[:space:]]*=.*|Endpoint = $2|" "$1" 2>/dev/null || true; grep -q '^Endpoint[[:space:]]*=' "$1" 2>/dev/null || printf 'Endpoint = %s\n' "$2" >> "$1"; }
+slot_trace(){ curl -fsS -m 5 -x "http://127.0.0.1:$(slot_port "$1")" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null; }
+slot_ip(){ slot_trace "$1" | sed -n 's/^ip=//p'; }
+front_trace(){ curl -fsS -m 6 -x "http://127.0.0.1:$pub" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null; }
+front_trace_ok(){ printf '%s' "$(front_trace)" | grep -qE '^warp=(on|plus)'; }
+ip64(){ local ip=${1,,}; ip=${ip%%%*}; if [[ $ip == *:* ]]; then printf '%s' "$ip" | cut -d: -f1-4; else printf '%s' "$ip"; fi; }
+
+port_listening(){ local p=$1; (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; }
+
+running_slot(){
+  local s=$1 p f; f=$(slot_pidf "$s"); [ -f "$f" ] || return 1
+  p=$(cat "$f" 2>/dev/null); [[ $p =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$p" 2>/dev/null || return 1
+  grep -qa wireproxy "/proc/$p/cmdline" 2>/dev/null || return 1
+  grep -qaF "$(slot_conf "$s")" "/proc/$p/cmdline" 2>/dev/null
+}
+slot_enosys(){ grep -qa 'function not implemented' "$(slot_log "$1")" 2>/dev/null; }
+probe_slot(){ slot_enosys "$1" && return 1; slot_trace "$1" | grep -qE '^warp=(on|plus)'; }
+
+front_running(){
+  local p; [ -f "$front_pid" ] || return 1
+  p=$(cat "$front_pid" 2>/dev/null); [[ $p =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$p" 2>/dev/null || return 1
+  grep -qa oc-switchboard "/proc/$p/cmdline" 2>/dev/null
+}
+front_stop(){ front_running && kill "$(cat "$front_pid")" 2>/dev/null; rm -f "$front_pid"; }
+front_start(){ # a porta pública é do front, nunca do wireproxy
+  front_running && port_listening "$pub" && return 0
+  front_running || true
+  pkill -f "wireproxy -c $base/wireproxy.conf" 2>/dev/null || true  # layout antigo segurava a porta pública
+  [ -x "$sb" ] || { echo "switchboard ausente: $sb" >&2; return 1; }
+  front_stop
+  : > "$front_log"
+  nohup "$sb" "$pub" "$port_a" "$port_b" "$cur_file" >>"$front_log" 2>&1 &
+  echo $! > "$front_pid"
+  local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    front_running && port_listening "$pub" && return 0
+    sleep 0.2
+  done
+  echo "switchboard não abriu 127.0.0.1:$pub" >&2
+  return 1
+}
+
+generate(){ cd "$base" || return 1; rm -f "$base/wgcf-account.toml" "$prof"; "$wgcf_bin" register --accept-tos >>"$base/register.log" 2>&1 && "$wgcf_bin" generate >>"$base/register.log" 2>&1 && [ -f "$prof" ]; }
+register_new(){ # mantém o perfil anterior até o novo registro dar certo: um pedido limitado não pode deixar o WARP morto
+  local n=0
+  [ -f "$prof" ] && cp -f "$prof" "$backup_prof"
+  [ -f "$base/wgcf-account.toml" ] && cp -f "$base/wgcf-account.toml" "$backup_acc"
+  while :; do
+    if generate; then chmod 600 "$prof" "$base/wgcf-account.toml" 2>/dev/null || true; rm -f "$backup_prof" "$backup_acc"; return 0; fi
+    n=$((n + 1))
+    [ "$n" -ge 3 ] && break
+    sleep 8
+  done
+  [ -f "$backup_prof" ] && mv -f "$backup_prof" "$prof"
+  [ -f "$backup_acc" ] && mv -f "$backup_acc" "$base/wgcf-account.toml"
+  chmod 600 "$prof" "$base/wgcf-account.toml" 2>/dev/null || true
+  return 1
+}
+
+launch_slot(){ # launch_slot <slot> [endpoint]: um wireproxy por slot; o antigo continua servindo enquanto o novo aquece
+  local s=$1 ep=${2:-} c p
+  c=$(slot_conf "$s"); cp -f "$prof" "$c" || return 1
+  [ -n "$ep" ] && set_endpoint "$c" "$ep"
+  printf '\n[http]\nBindAddress = 127.0.0.1:%s\n' "$(slot_port "$s")" >> "$c"
+  : > "$(slot_log "$s")"
+  nohup "$wp_bin" -c "$c" >>"$(slot_log "$s")" 2>&1 &
+  p=$!; echo "$p" > "$(slot_pidf "$s")"
+  return 0
+}
+stop_slot(){
+  local s=$1 p f i; f=$(slot_pidf "$s")
+  if [ -f "$f" ]; then
+    p=$(cat "$f" 2>/dev/null)
+    if [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then
+      kill "$p" 2>/dev/null
+      for i in 1 2 3 4 5; do kill -0 "$p" 2>/dev/null || break; sleep 1; done
+      kill -9 "$p" 2>/dev/null
+    fi
+    rm -f "$f"
+  fi
+  pkill -f "wireproxy -c $(slot_conf "$s")" 2>/dev/null || true
+}
+stop_all(){
+  stop_slot a; stop_slot b
+  pkill -f "wireproxy -c $base/wireproxy.conf" 2>/dev/null || true
+  pkill -f "wireproxy -c $base/wireproxy\.[ab]\.conf" 2>/dev/null || true
+  rm -f "$valid_file" 2>/dev/null || true
+}
+write_valid(){
+  local tr="$1" ip colo
+  ip=$(printf '%s' "$tr" | sed -n 's/^ip=//p' | head -1)
+  colo=$(printf '%s' "$tr" | sed -n 's/^colo=//p' | head -1)
+  [ -n "$ip" ] || return 1
+  {
+    printf 'at=%s\n' "$(date +%s 2>/dev/null || echo 0)"
+    printf 'ip=%s\n' "$ip"
+    printf 'colo=%s\n' "$colo"
+    printf 'port=%s\n' "$pub"
+    printf 'mode=status\n'
+  } > "$valid_file.tmp" 2>/dev/null && mv -f "$valid_file.tmp" "$valid_file" 2>/dev/null
+  return 0
+}
+
+connect(){ # sobe o slot atual ou rotaciona para um /64 novo: serializado, e um limite enfileirado durante a última rotação não rotaciona duas vezes
+  local s t old="" i ep tr new_ip old_key="" key tries=0 rotate=0 got=0 fallback_ep="" now flip lp ci confirm_ok=0
+
+  local lock_wait=0 lock_max=${WARP_LOCK_WAIT:-60} lm
+  lock_dir="$base/connect.lock"
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    lock_wait=$((lock_wait + 1))
+    lp=$(cat "$lock_dir/pid" 2>/dev/null)
+    if [ -n "$lp" ] && [[ $lp =~ ^[0-9]+$ ]] && ! kill -0 "$lp" 2>/dev/null; then rm -rf "$lock_dir"; continue; fi
+    if [ -z "$lp" ]; then
+      lm=$(stat -c %Y "$lock_dir" 2>/dev/null || echo 0)
+      [ $(( $(date +%s) - lm )) -gt 5 ] && { rm -rf "$lock_dir"; continue; }
+    elif [ -d "$lock_dir" ] && [ -z "$(find "$lock_dir" -maxdepth 0 -mmin -5 2>/dev/null)" ]; then
+      rm -rf "$lock_dir"; continue
+    fi
+    if [ "$lock_wait" -ge "$lock_max" ]; then echo "outra rotação ainda está rodando" >&2; return 1; fi
+    sleep 1
+  done
+  printf '%s\n' $$ > "$lock_dir/pid"
+  trap 'rm -rf "$lock_dir" 2>/dev/null' EXIT INT TERM
+  front_start || { echo "switchboard não subiu em 127.0.0.1:$pub" >&2; return 1; }
+  [ -f "$base/rotate.request" ] && { rotate=1; rm -f "$base/rotate.request"; }
+  s=$(cur_slot)
+  # Caminho rápido: slot atual sadio, perfil não mudou e resposta real warp=on.
+  if [ "$rotate" = 0 ] && [ -n "$s" ] && running_slot "$s" && [ ! "$prof" -nt "$(slot_pidf "$s")" ] && probe_slot "$s"; then
+    for ci in 1 2 3; do
+      tr=$(front_trace)
+      if printf '%s' "$tr" | grep -qE '^warp=(on|plus)'; then write_valid "$tr" || true; return 0; fi
+      sleep 0.3
+    done
+    front_stop
+    front_start || true
+    tr=$(front_trace)
+    if printf '%s' "$tr" | grep -qE '^warp=(on|plus)'; then write_valid "$tr" || true; return 0; fi
+  fi
+  # um limite que já estava no log enquanto a rotação anterior rodava pertence à rota antiga
+  now=$(date +%s); flip=$(cat "$base/last.flip" 2>/dev/null || echo 0); [[ $flip =~ ^[0-9]+$ ]] || flip=0
+  if [ "$rotate" = 1 ] && [ -n "$s" ] && running_slot "$s" && probe_slot "$s" && [ $(( now - flip )) -lt 20 ]; then
+    echo "rotação acabou de acontecer, ignorando limite enfileirado" >&2
+    return 0
+  fi
+  if [ -n "$s" ] && running_slot "$s"; then old=$s; fi
+  if [ -n "$s" ]; then t=$(other_slot "$s"); else t=a; fi
+  stop_slot "$t"
+  [ -f "$prof" ] || register_new || { rm -rf "$lock_dir"; return 1; }
+  if [ -n "$old" ]; then
+    old_key=$(ip64 "$(slot_ip "$old")")
+    [ -n "$old_key" ] && [ "${HOT_ROTATE:-0}" = 1 ] && used_add "$old_key"
+  fi
+  while [ "$tries" -lt 8 ]; do
+    tries=$((tries + 1))
+    ep=$(next_endpoint) || break
+    launch_slot "$t" "$ep" || { rm -rf "$lock_dir"; return 1; }
+    new_ip=""
+    for ((i = 1; i <= 6; i++)); do
+      sleep 1
+      running_slot "$t" || break
+      if slot_enosys "$t"; then break; fi
+      tr=$(slot_trace "$t")
+      new_ip=$(printf '%s' "$tr" | sed -n 's/^ip=//p')
+      printf '%s' "$tr" | grep -qE '^warp=(on|plus)' && [ -n "$new_ip" ] && break
+      new_ip=""
+    done
+    if [ -z "$new_ip" ]; then
+      if slot_enosys "$t"; then echo "slot $t morreu com ENOSYS do proot (accept4) em $ep" >&2; else echo "slot $t não respondeu warp=on ($ep)" >&2; fi
+      stop_slot "$t"; continue
+    fi
+    key=$(ip64 "$new_ip")
+    if [ -n "$old_key" ] && [ "$key" = "$old_key" ]; then
+      stop_slot "$t"; echo "slot $t mesmo /64 em $ep, próximo endpoint" >&2; continue
+    fi
+    if used_has "$key"; then
+      fallback_ep=$ep; stop_slot "$t"; echo "slot $t /64 $key já gasto hoje em $ep, próximo endpoint" >&2; continue
+    fi
+    got=1; break
+  done
+  if [ "$got" = 0 ] && [ -n "$fallback_ep" ]; then
+    echo "sem /64 novo hoje, reutilizando $fallback_ep para manter o túnel de pé" >&2
+    launch_slot "$t" "$fallback_ep" || { rm -rf "$lock_dir"; return 1; }
+    new_ip=""
+    for ((i = 1; i <= 6; i++)); do
+      sleep 1
+      running_slot "$t" || break
+      slot_enosys "$t" && break
+      tr=$(slot_trace "$t")
+      new_ip=$(printf '%s' "$tr" | sed -n 's/^ip=//p')
+      printf '%s' "$tr" | grep -qE '^warp=(on|plus)' && [ -n "$new_ip" ] && break
+      new_ip=""
+    done
+    if [ -n "$new_ip" ]; then got=1; else stop_slot "$t"; echo "slot de fallback $t não respondeu" >&2; fi
+  fi
+  if [ "$got" = 0 ]; then
+    echo "nenhum /64 utilizável após $tries endpoints" >&2
+    rm -rf "$lock_dir"
+    return 1
+  fi
+  printf '%s\n' "$t" > "$cur_file.tmp"; mv -f "$cur_file.tmp" "$cur_file"
+  date +%s > "$base/last.flip"
+  # O switchboard derruba conexões vivas quando o slot muda (para o keep-alive
+  # não ficar preso no IP antigo); a primeira checagem pode cair junto. Espera
+  # o poller e tenta de novo antes de concluir que o front está ruim.
+  sleep 0.5
+  for ci in 1 2 3 4; do
+    if front_running && port_listening "$pub" && front_trace_ok; then confirm_ok=1; break; fi
+    sleep 0.4
+  done
+  if [ "$confirm_ok" != 1 ]; then
+    front_stop; front_start || true
+    for ci in 1 2 3 4; do
+      if front_running && port_listening "$pub" && front_trace_ok; then confirm_ok=1; break; fi
+      sleep 0.4
+    done
+    if [ "$confirm_ok" != 1 ]; then
+      echo "porta pública $pub não respondeu warp=on após promover o slot $t" >&2
+      if [ -n "$old" ] && [ "$old" != "$t" ] && running_slot "$old" && probe_slot "$old"; then
+        printf '%s\n' "$old" > "$cur_file.tmp"; mv -f "$cur_file.tmp" "$cur_file"
+        stop_slot "$t"
+        front_stop; front_start || true
+      else
+        stop_slot "$t"
+      fi
+      rm -rf "$lock_dir"
+      return 1
+    fi
+  fi
+  tr=$(front_trace); write_valid "$tr" || true
+  # a limpeza atrasada nunca pode matar um slot que uma rotação posterior promoveu de novo
+  if [ -n "$old" ] && [ "$old" != "$t" ]; then ( sleep 15; [ "$(cat "$cur_file" 2>/dev/null)" = "$old" ] || stop_slot "$old" ) >/dev/null 2>&1 & fi
+  rm -rf "$lock_dir"
+  return 0
+}
+
+status_cmd(){
+  local tr ip
+  if front_running && [ -n "$(cur_slot)" ] && running_slot "$(cur_slot)"; then
+    if ! slot_enosys "$(cur_slot)"; then
+      tr=$(front_trace)
+      ip=$(printf '%s' "$tr" | sed -n 's/^ip=//p' | head -1)
+      if [ -n "$ip" ] && printf '%s' "$tr" | grep -qE '^warp=(on|plus)'; then
+        write_valid "$tr" || true
+        echo "Status update: Connected"
+        return 0
+      fi
+    fi
+  fi
+  echo "Status update: Disconnected"
+  return 1
+}
+
+case "$cmd" in
+  --version|-V|version) echo "warp-cli (MTK wireproxy) 1.0"; exit 0 ;;
+  registration)
+    case "$sub" in
+      show) [ -f "$prof" ] || exit 1; echo "Registration ID: wireguard" ;;
+      new) if [ -f "$prof" ]; then : > "$base/rotate.request"; exit 0; fi; register_new ;;  # mesma conta, endpoint novo: rápido, sem throttle do wgcf
+      delete) exit 0 ;;  # mantém o perfil que funciona: o endpoint rotaciona, o túnel nunca fica sem rota
+      *) exit 1 ;;
+    esac ;;
+  mode) exit 0 ;;
+  proxy)
+    if [ "$sub" = port ] && [ -n "${args[2]:-}" ]; then
+      case "${args[2]}" in ''|*[!0-9]*) exit 1 ;; esac
+      if [ "$(cat "$port_file" 2>/dev/null)" != "${args[2]}" ]; then
+        printf '%s\n' "${args[2]}" > "$port_file"
+        front_stop
+      fi
+    fi
+    exit 0 ;;
+  connect) connect; exit $? ;;
+  disconnect) stop_all; front_stop; exit 0 ;;
+  status) status_cmd; exit $? ;;
+  *) exit 0 ;;
+esac

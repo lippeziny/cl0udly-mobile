@@ -1,0 +1,59 @@
+#!/bin/bash
+# cl0udly egress driver: runs mtk-ipboost up/rotate without the MTK launcher.
+# usage: cl0udly-egress.sh <up|rotate|burn|status> [warp|tor|proxy|ip]
+cmd="${1:-up}"
+eg="${2:-warp}"
+
+export HOME=/root
+export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export MTK_IPBOOST_HOME=/root/.config/mtk-ipboost
+export MTK_IPBOOST_STATE=/root/.local/share/mtk-ipboost
+export IPB_HOME="$MTK_IPBOOST_HOME" IPB_STATE="$MTK_IPBOOST_STATE"
+IPB_LIB_DIR="$IPB_HOME/lib"
+export IPB_LIB="$IPB_LIB_DIR"
+export IPB_CONF="$IPB_HOME/mtk-ipboost.conf" IPB_LOG="$IPB_STATE/ipboost.log"
+export IPB_CLI="$IPB_HOME/bin/mtk-ip"
+mkdir -p "$IPB_STATE" "$IPB_HOME" "$HOME/.local/bin" /root/.config/opencode-infinite/warp-wg 2>/dev/null || true
+
+for f in core pool warp proxy tor hunt; do
+  [ -f "$IPB_LIB/$f.sh" ] && . "$IPB_LIB/$f.sh"
+done
+ipb_conf_load
+
+# stubs normally provided by the Mobile TK launcher
+say() { local l="${1:-info}"; shift || true; printf '[%s] %s\n' "$l" "$*"; }
+tx() { printf '%s' "${1:-}"; }
+probe_ip() { return 2; }
+load_cfg() { :; }
+
+STATE_DIR=/root/.config/opencode-infinite
+PROXY_PORT=$(ipb_conf_get "$STATE_DIR/config.env" PROXY_PORT 40000)
+[[ $PROXY_PORT =~ ^[0-9]+$ ]] || PROXY_PORT=40000
+export PROXY_PORT
+EGRESS=$(ipb_conf_get "$STATE_DIR/config.env" OC_EGRESS_DEFAULT WARP)
+case "$(printf '%s' "$eg" | tr 'A-Z' 'a-z')" in
+  warp) EGRESS=WARP ;;
+  tor) EGRESS=TOR ;;
+  proxy) EGRESS=PROXY ;;
+esac
+export EGRESS
+
+case "$cmd" in
+  up|rotate)
+    PROXY_URL=""
+    if [ "$cmd" = up ]; then ipb_egress_up; rc=$?; else ipb_egress_rotate; rc=$?; fi
+    printf 'PROXY_URL=%s\n' "${PROXY_URL:-}"
+    exit "$rc"
+    ;;
+  burn)
+    ipb_burn_add "${2:-}" manual
+    exit 0
+    ;;
+  status)
+    printf 'PROXY_URL=%s\n' "http://127.0.0.1:${PROXY_PORT}"
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
