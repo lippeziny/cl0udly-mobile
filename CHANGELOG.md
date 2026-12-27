@@ -1,0 +1,22 @@
+# Changelog
+
+## [0.0.6](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.5...v0.0.6) (2026-12-27)
+
+
+### Features
+
+* **composer:** Enter sends on physical keyboard by default ([a1315a8](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/a1315a8e84ffda7351bf11e56f9196df52c44cec))
+
+
+### Bug Fixes
+
+* **chess:** fit the board on screen in landscape ([ce58c1c](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/ce58c1cb1e5917b44bb45baff26f2a8d37a03f15))
+* **chess:** keep result page buttons on screen in landscape ([0c2b7b8](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/0c2b7b83d11390f96a747e263c52c1303b760dc5))
+* **chess:** size the board from the rows' full height ([7008933](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/70089333c08014836415e3bf820a4c76ff1c9ffe))
+* **ui:** keep screen visible beside side list on wide windows ([a9959e3](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/a9959e3d61133df2a413152b9128b6e22319ce8f))
+
+
+### Continuous Integration
+
+* **android:** build signed APK and publish to GitHub Releases ([eae1ff5](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/eae1ff5a18508088b1223710a2013ad748b33638))
+* cut releases with release-please like web-video-castor ([ef8bf0d](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/ef8bf0d1ae11b38da4977348ed662c2ac5f06aaf))
