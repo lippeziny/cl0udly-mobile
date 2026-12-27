@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.14](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.13...v0.0.14) (2026-12-27)
+
+
+### Features
+
+* add egress limit consumption ring and remove WARP popups ([d6054a6](https://github.com/lippeziny/cl0udly-mobile/commit/d6054a610adef5453910422437abf6d5b1e6cf09))
+
 ## [0.0.13](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.12...v0.0.13) (2026-12-27)
 
 
