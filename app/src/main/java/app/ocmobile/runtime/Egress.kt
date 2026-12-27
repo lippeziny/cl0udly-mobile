@@ -2,6 +2,10 @@ package app.ocmobile.runtime
 
 import android.util.Log
 import app.ocmobile.Graph
+import app.ocmobile.api.OpenCodeApi
+import app.ocmobile.api.str
+import app.ocmobile.data.HiddenSessions
+import app.ocmobile.data.Limits
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -13,6 +17,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -36,7 +45,7 @@ import java.util.concurrent.Executors
 object Egress {
     data class State(
         val preset: String = "off",
-        val phase: String = "idle", // idle | starting | rotating | ready | error
+        val phase: String = "idle", // idle | starting | rotating | verifying | ready | error
         val ip: String = "",
         val warp: String = "",
         val loc: String = "",
@@ -44,8 +53,21 @@ object Egress {
         val message: String = "",
         val log: List<String> = emptyList(),
         val busy: Boolean = false,
+        /** Which exit IP try this is (1-based) and how many are allowed before giving up. */
+        val attempt: Int = 0,
+        val maxAttempts: Int = 0,
+        /** true = the free model answered over this IP, false = rate limited, null = not checked yet. */
+        val clean: Boolean? = null,
+        /** Why the route moved: "limit" (a chat hit the limit) or "manual" (the New IP button). */
+        val reason: String = "",
+        /** The chat that hit the limit, so its screen can show the live output card. */
+        val chat: String = "",
+        /** When the last rotation/check finished: the UI keeps the result up for a few seconds. */
+        val endedAt: Long = 0,
     )
 
+    /** How many fresh exit IPs to try before giving up (same idea as ROTATE_TRIES_MAX in opencode-infinite). */
+    const val MAX_TRIES = 4
     const val FRONT_PORT = 41000
     private const val SLOT_A_PORT = 41011
     private const val SLOT_B_PORT = 41012
@@ -101,7 +123,7 @@ object Egress {
     suspend fun ensureReady(): Boolean = mutex.withLock { ensureLocked(rotate = false) }
 
     /** Swaps the route for a brand-new exit IP (same preset). True when the front now uses a different exit. */
-    suspend fun rotate(): Boolean = mutex.withLock { ensureLocked(rotate = true) }
+    suspend fun rotate(chat: String = ""): Boolean = mutex.withLock { ensureLocked(rotate = true, chat = chat) }
 
     /** Saves the preset, brings it up and restarts the server so it picks up the proxy environment. */
     suspend fun selectPreset(preset: String) {
@@ -118,41 +140,165 @@ object Egress {
         if (wasRunning) Graph.runtime.startServer()
     }
 
-    private suspend fun ensureLocked(rotate: Boolean): Boolean {
+    /** Sessions the IP probe opens: hidden from the chat list and from the limit handlers. */
+    fun isProbe(sessionId: String): Boolean = sessionId in probeIds
+
+    private val probeIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private suspend fun ensureLocked(rotate: Boolean, chat: String = ""): Boolean {
         val preset = Graph.prefs.egressPreset
         if (preset == "off") { stopAllLocked(); return false }
         if (!startFront()) {
-            _state.update { it.copy(phase = "error", preset = preset, busy = false, message = "Local proxy could not listen on 127.0.0.1:$FRONT_PORT") }
+            _state.update { it.copy(phase = "error", preset = preset, busy = false, message = "Local proxy could not listen on 127.0.0.1:$FRONT_PORT", endedAt = System.currentTimeMillis()) }
             return false
         }
-        if (_state.value.preset != preset) {
+        val before = _state.value
+        // nothing to do when the route is already up and was verified on this preset
+        if (!rotate && before.preset == preset && before.phase == "ready" && before.clean != null) return true
+        if (before.preset != preset) {
             stopRoutesLocked()
             _state.update { it.copy(preset = preset) }
         }
-        _state.update { it.copy(preset = preset, busy = true, phase = if (rotate) "rotating" else "starting", message = "") }
-        val ok = try {
-            when (preset) {
-                "warp" -> ensureWarpLocked(rotate)
-                "proxy" -> ensureProxyLocked(rotate)
-                "tor" -> ensureTorLocked(rotate)
-                else -> false
+        val startedAt = System.currentTimeMillis()
+        var ok = false
+        var clean: Boolean? = null
+        var failMsg = ""
+        for (attempt in 1..MAX_TRIES) {
+            _state.update {
+                it.copy(
+                    preset = preset, busy = true,
+                    phase = if (rotate || attempt > 1) "rotating" else "starting",
+                    attempt = attempt, maxAttempts = MAX_TRIES, clean = null,
+                    reason = when { chat.isNotBlank() -> "limit"; rotate -> "manual"; else -> "" },
+                    chat = if (rotate) chat else "", message = "", endedAt = 0,
+                )
             }
-        } catch (e: Exception) {
-            addLog("$preset failed: ${e.message}")
-            false
-        }
-        if (!ok) {
-            val msg = when (preset) {
-                "warp" -> "Cloudflare WARP did not come up"
-                "proxy" -> "No working free proxy found"
-                "tor" -> "Tor did not come up"
-                else -> "Unknown route"
+            if (rotate || attempt > 1) addLog("trying IP $attempt/$MAX_TRIES")
+            val up = try {
+                when (preset) {
+                    "warp" -> ensureWarpLocked(rotate || attempt > 1)
+                    "proxy" -> ensureProxyLocked(rotate || attempt > 1)
+                    "tor" -> ensureTorLocked(rotate || attempt > 1)
+                    else -> false
+                }
+            } catch (e: Exception) {
+                addLog("$preset failed: ${e.message}")
+                false
             }
-            _state.update { it.copy(phase = "error", busy = false, preset = preset, message = msg) }
-        } else {
-            _state.update { it.copy(preset = preset, busy = false) }
+            if (!up) {
+                failMsg = when (preset) {
+                    "warp" -> "Cloudflare WARP did not come up"
+                    "proxy" -> "No working free proxy found"
+                    "tor" -> "Tor did not come up"
+                    else -> "Unknown route"
+                }
+                break
+            }
+            ok = true
+            _state.update { it.copy(phase = "verifying", busy = true) }
+            val res = probeLocked()
+            clean = res
+            if (res == false) {
+                addLog("IP ${_state.value.ip} is rate limited — trying another")
+                burnExitLocked(preset)
+                ok = false
+                failMsg = "Every new IP was still rate limited"
+                continue
+            }
+            break
         }
-        return ok
+        val now = System.currentTimeMillis()
+        if (ok) {
+            _state.update {
+                it.copy(
+                    preset = preset, phase = "ready", busy = false, clean = clean, endedAt = now,
+                    message = when (clean) { true -> "clean"; false -> "limit"; else -> "" },
+                    // keep the report on screen for a moment, then let it fade
+                    log = it.log,
+                )
+            }
+            if (clean != true) addLog("route ready: ${_state.value.ip} ${_state.value.loc}".trim())
+            else addLog("clean IP ${_state.value.ip} ${_state.value.loc} ${_state.value.backend}".trim())
+            return true
+        }
+        _state.update {
+            it.copy(
+                phase = "error", busy = false, preset = preset, clean = clean, endedAt = now,
+                message = failMsg.ifBlank { "No working exit IP" },
+            )
+        }
+        scope.launch { runCatching { addLog("no clean IP after ${((System.currentTimeMillis() - startedAt) / 1000)}s") } }
+        return false
+    }
+
+    /**
+     * A tiny free-model request through the local server (and so through the front proxy): a real answer means
+     * the exit IP is clean, a limit answer means it is burned, anything else leaves it unknown (null).
+     */
+    private suspend fun probeLocked(): Boolean? {
+        if (Graph.devices.isRemote) return null
+        if (Graph.runtime.state.value !is RuntimeState.Running) return null
+        val dir = "/root/.egress"
+        val provider = Graph.prefs.providerId.ifBlank { "opencode" }
+        val model = Graph.prefs.modelId.ifBlank { "deepseek-v4.1-flash-free" }
+        return withContext(Dispatchers.IO) {
+            runCatching { Graph.paths.host(dir).mkdirs() }
+            val api = OpenCodeApi(Graph.prefs)
+            val sid = try { api.createSession(dir, title = "IP check").id } catch (e: Exception) { addLog("probe: no session (${e.message})"); return@withContext null }
+            probeIds.add(sid)
+            HiddenSessions.add(sid)
+            try {
+                val parts = buildJsonArray {
+                    add(buildJsonObject {
+                        put("type", "text")
+                        put("text", "Reply with one word: ok")
+                    })
+                }
+                api.promptAsync(sid, dir, parts, providerID = provider, modelID = model, agent = null, variant = null)
+                val deadline = System.currentTimeMillis() + 40_000
+                while (System.currentTimeMillis() < deadline) {
+                    delay(1200)
+                    val msgs = runCatching { api.messages(sid, dir, limit = 6) }.getOrNull()
+                    val a = msgs?.lastOrNull { !it.info.isUser } ?: continue
+                    val err = a.info.error
+                    if (err != null) {
+                        val name = err.str("name") ?: ""
+                        val msg = a.info.errorMessage ?: err.toString()
+                        if (Limits.isLimit(name, msg)) { addLog("probe: exit is rate limited"); return@withContext false }
+                        addLog("probe: model error $name")
+                        return@withContext null
+                    }
+                    if (a.info.time.completed != null) {
+                        val text = a.parts.filter { it.type == "text" }.joinToString(" ") { it.text }.trim()
+                        if (text.length < 500 && Limits.isLimit(null, text)) return@withContext false
+                        addLog("probe: clean exit (${text.take(24)})")
+                        return@withContext true
+                    }
+                }
+                runCatching { api.abort(sid, dir) }
+                addLog("probe: timed out — exit marked unknown")
+                null
+            } catch (e: Exception) {
+                addLog("probe failed: ${e.message}")
+                null
+            } finally {
+                probeIds.remove(sid)
+                runCatching { withTimeoutOrNull(4000) { api.deleteSession(sid, dir) } }
+            }
+        }
+    }
+
+    /** Remembers the exit that just failed the probe, so the route helpers never pick it again. */
+    private suspend fun burnExitLocked(preset: String) {
+        val ip = _state.value.ip
+        if (ip.isBlank()) return
+        when (preset) {
+            "warp" -> runCatching { burnKey(File(Graph.paths.host(WARP_DIR)), ip64(ip)) }
+            "proxy" -> runCatching {
+                File(Graph.paths.host(EGRESS_ROOT), "proxy.ip").writeText("")
+                File(Graph.paths.host(EGRESS_ROOT), "proxy.backend").writeText("")
+            }
+        }
     }
 
     private fun stopAllLocked() {
@@ -290,12 +436,12 @@ object Egress {
         }.getOrElse { addLog("could not install $name: ${it.message}"); false }
     }
 
-    private fun setReady(t: Trace, backend: String) {
+    private fun setRoute(t: Trace, backend: String) {
         _state.update {
             it.copy(
-                phase = "ready", ip = t.ip,
+                ip = t.ip,
                 warp = if (t.warp == "on" || t.warp == "plus") t.warp else "",
-                loc = t.loc, backend = backend, message = "", busy = false,
+                loc = t.loc, backend = backend, message = "",
             )
         }
     }
@@ -376,7 +522,7 @@ object Egress {
                 val t = traceVia("127.0.0.1", slotPort(cur))
                 if (t != null && (t.warp == "on" || t.warp == "plus")) {
                     setActive(cur)
-                    setReady(t, "warp:$cur")
+                    setRoute(t, "warp:$cur")
                     return true
                 }
             }
@@ -489,7 +635,7 @@ object Egress {
         }
         if (oldKey != null) burnKey(dir, oldKey)
         setActive(target, old)
-        setReady(t, "warp:$target")
+        setRoute(t, "warp:$target")
         addLog("warp $target: ${t.ip} ${t.loc} warp=${t.warp}")
         if (old != null) {
             scope.launch {
@@ -551,7 +697,7 @@ object Egress {
     private fun setProxyBackend(host: String, port: Int, t: Trace) {
         candidates = listOf(host to port)
         runCatching { File(Graph.paths.host(EGRESS_ROOT), "proxy.backend").writeText("$host:$port") }
-        setReady(t, "proxy $host:$port")
+        setRoute(t, "proxy $host:$port")
     }
 
     // ---------- Tor ----------
@@ -575,7 +721,7 @@ object Egress {
             if (t != null) {
                 torIp = t.ip
                 candidates = listOf("127.0.0.1" to TOR_PORT)
-                setReady(t, "tor")
+                setRoute(t, "tor")
                 return true
             }
         }
@@ -608,7 +754,7 @@ object Egress {
             if (oldIp.isNotBlank() && got.ip == oldIp) { addLog("tor round $round: same exit, restarting"); continue }
             torIp = got.ip
             candidates = listOf("127.0.0.1" to TOR_PORT)
-            setReady(got, "tor")
+            setRoute(got, "tor")
             addLog("tor: ${got.ip} ${got.loc}")
             return true
         }

@@ -78,12 +78,25 @@ fun EgressScreen(nav: Nav) {
             SectionLabel("Now")
             SettingsGroup {
                 SettingsRow("State", subtitle = when {
-                    st.busy -> if (st.phase == "rotating") "Swapping the exit IP…" else "Bringing the route up…"
+                    st.busy -> when (st.phase) {
+                        "rotating" -> "Trying IP ${st.attempt}/${st.maxAttempts}…"
+                        "verifying" -> "Checking the new IP…"
+                        else -> "Bringing the route up…"
+                    }
                     st.phase == "ready" -> "Ready"
                     st.phase == "error" -> "Not ready"
                     p.egressPreset == "off" -> "Off"
                     else -> "Idle"
                 }, icon = Ic.Globe)
+                if (st.phase == "ready" || st.phase == "error") SettingsRow(
+                    "IP check",
+                    subtitle = when (st.clean) {
+                        true -> "Clean — the free model answers over this IP"
+                        false -> "Rate limited — a limit answer came back"
+                        else -> "Not tested yet"
+                    },
+                    icon = Ic.Shield,
+                )
                 if (st.ip.isNotBlank()) SettingsRow(
                     "Exit IP",
                     subtitle = listOfNotNull(st.ip, st.loc.takeIf { it.isNotBlank() }, st.warp.takeIf { it.isNotBlank() }?.let { "warp=$it" }).joinToString(" · "),

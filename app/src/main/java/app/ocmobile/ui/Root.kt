@@ -523,6 +523,9 @@ private fun Shell(rt: RuntimeState) {
               )
               val cur = nav.current
               if (cur == Route.Home || cur == Route.NewCode || cur == Route.Code || cur is Route.Chat) ServerBanner(rt)
+              if (cur == Route.Home || cur == Route.NewCode || cur == Route.Code || cur is Route.Chat || cur == Route.Egress) {
+                  app.ocmobile.ui.components.EgressTopBar { nav.push(Route.Egress) }
+              }
           }
               androidx.compose.animation.AnimatedVisibility(
                   floatTabs, Modifier.align(Alignment.BottomCenter),

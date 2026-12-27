@@ -374,7 +374,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     private fun publish() {
         val hidden = incognitoSet() + leaving
         sessions.value = all.value.values
-            .filter { it.parentID == null && it.time.archived == null && it.id !in hidden }
+            .filter { it.parentID == null && it.time.archived == null && it.id !in hidden && !HiddenSessions.has(it.id) }
             .sortedByDescending { it.time.updated }
     }
 
@@ -849,6 +849,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * hops to another free model as before.
      */
     private fun rotateAndRetry(id: String): Boolean {
+        if (Egress.isProbe(id)) return false
         if (prefs.egressPreset == "off" || !prefs.egressAuto) return false
         val cur = prefs.providerId + "/" + prefs.modelId
         if (prefs.providerId != "opencode" || Team.cost(cur) != "free") return false
@@ -872,15 +873,22 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             Graph.scope.launch {
                 var fellBack = false
                 try {
-                    val ok = Egress.rotate()
+                    val ok = Egress.rotate(id)
                     if (!ok) {
                         toasts.tryEmit("Could not get a new IP, trying another model")
                         fellBack = true
                         return@launch
                     }
                     rotateTimes.addLast(System.currentTimeMillis())
-                    val ip = Egress.state.value.ip
-                    toasts.tryEmit(if (ip.isNotBlank()) "New IP $ip — trying again" else "New IP — trying again")
+                    val st = Egress.state.value
+                    val ip = st.ip
+                    toasts.tryEmit(
+                        when {
+                            ip.isBlank() -> "New IP — trying again"
+                            st.clean == true -> "Clean IP $ip — trying again"
+                            else -> "New IP $ip — trying again"
+                        }
+                    )
                     while (true) {
                         val ids = synchronized(limitWaiting) {
                             if (limitWaiting.isEmpty()) { limitRunning.set(false); emptyList() }

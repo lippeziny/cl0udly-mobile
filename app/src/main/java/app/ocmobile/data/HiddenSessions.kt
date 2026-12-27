@@ -20,6 +20,8 @@ object HiddenSessions {
     fun claim(info: JsonObject?, dir: String): Boolean {
         val id = info?.str("id") ?: return false
         if (id in ids) return true
+        // the IP check the egress rotation runs before a new exit is accepted
+        if (info.str("directory") == "/root/.egress" && info.str("title") == "IP check") { ids += id; return true } // i18n-ignore
         if (info.str("directory") != dir || info.str("title") !in titles) return false
         ids += id
         return true
