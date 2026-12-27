@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.0.10](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.9...v0.0.10) (2026-12-27)
+
+
+### Features
+
+* **egress:** live IP rotation status, clean-IP probe before retry ([e1af1d3](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/e1af1d35615be06c655ae778a1c9e116a256d488))
+* **remote:** share this phone and send tasks to paired phones ([2572484](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/2572484322f811fded0523e5476d95f1136c61e9))
+
+
+### Bug Fixes
+
+* compile errors in egress live UI ([bc6f2b6](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/bc6f2b6978155bdd952b6b1ed2c8904ed0df2815))
+* **egress:** run WARP without proot seccomp, verify gateway TLS and bypass local IPs in the proxy front ([ec5dc4e](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/ec5dc4e137efa22b4581004909a6d8389a7385bb))
+* **remote:** expose ShareTask type for taskJson ([e33756d](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/commit/e33756d41c24b46eab11b151dc47513637a28593))
+
 ## [0.0.9](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.8...v0.0.9) (2026-12-27)
 
 
