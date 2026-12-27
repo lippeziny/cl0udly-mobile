@@ -63,10 +63,11 @@ class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeControl
                 val busy = runtime.isWorking() || Graph.chats.statuses.value.isNotEmpty()
                 val hold = busy && now - failingSince < 600_000
                 val healthDead = !hold && runCatching { api.healthVersionOrThrow(patient = true) }.isFailure
-                if (!hold && (healthDead || now - failingSince > 180_000)) {
+                // a healthy server is left alone: only a dead one gets restarted, in place, so the service never moves
+                if (healthDead && runtime.state.value is RuntimeState.Running) {
                     restarted = now; failingSince = 0L
-                    runtime.logLine("event stream never opened: restarting the server") // i18n-ignore
-                    runtime.stopServer(); delay(1500); runtime.startServer()
+                    runtime.logLine("event stream never opened and the server is not answering: restarting in place") // i18n-ignore
+                    runtime.restartServerInPlace("event stream failed")
                 }
             }
             delay(backoff)

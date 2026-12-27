@@ -14,6 +14,7 @@ import androidx.compose.runtime.setValue
 import app.ocmobile.Graph
 import app.ocmobile.MainActivity
 import app.ocmobile.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,45 +39,75 @@ class ServerService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + kotlinx.coroutines.CoroutineExceptionHandler { _, e -> android.util.Log.e("cl0udly", "server service job failed", e) }) // i18n-ignore
     private var job: Job? = null
+    private var collectorJob: Job? = null
     private var wake: PowerManager.WakeLock? = null
+    private var destroyed = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannel()
-        startForeground(ID, notification("Starting server…"))
+        startForeground(ID, notification(stateText(Graph.runtime.state.value)))
         if (intent?.action == ACTION_STOP) {
             Graph.runtime.stopServer()
             stopSelf()
             return START_NOT_STICKY
         }
         applyWake()
-        if (intent?.action == ACTION_WAKE && job != null) return START_STICKY
-        if (job == null) {
+        ensureCollector()
+        refreshNotification()
+        if (intent?.action == ACTION_WAKE && job?.isActive == true) return START_STICKY
+        if (job?.isActive != true) {
             job = scope.launch {
-                launch {
-                    Graph.runtime.state.collect { s ->
-                        val text = when (s) {
-                            is RuntimeState.Running -> "OpenCode ${s.version}, localhost:${Graph.prefs.serverPort}"
-                            is RuntimeState.Crashed -> "Server crashed"
-                            else -> "Starting server…"
-                        }
-                        getSystemService(NotificationManager::class.java).notify(ID, notification(text))
+                try {
+                    Graph.runtime.supervise()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    android.util.Log.e("cl0udly", "server supervisor failed", e) // i18n-ignore
+                } finally {
+                    job = null
+                    if (!destroyed) {
+                        stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                        stopSelf()
                     }
                 }
-                Graph.runtime.supervise()
-                stopSelf()
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        Graph.runtime.requestStop()
+        destroyed = true
         scope.cancel()
+        collectorJob = null
+        job = null
         wake?.let { if (it.isHeld) it.release() }
         wake = null; wakeHeld = false
+        stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        getSystemService(NotificationManager::class.java).cancel(ID)
         super.onDestroy()
+    }
+
+    private fun stateText(s: RuntimeState): String = when (s) {
+        is RuntimeState.Running -> "OpenCode ${s.version}, localhost:${Graph.prefs.serverPort}"
+        is RuntimeState.Crashed -> if (s.message.contains("Restarting", ignoreCase = true)) "Restarting…" else "Server crashed"
+        is RuntimeState.Stopped -> "Stopped"
+        else -> "Starting server…"
+    }
+
+    private fun ensureCollector() {
+        if (collectorJob?.isActive == true) return
+        collectorJob = scope.launch {
+            Graph.runtime.state.collect { s ->
+                if (!destroyed) getSystemService(NotificationManager::class.java).notify(ID, notification(stateText(s)))
+            }
+        }
+    }
+
+    private fun refreshNotification() {
+        if (destroyed) return
+        getSystemService(NotificationManager::class.java).notify(ID, notification(stateText(Graph.runtime.state.value)))
     }
 
     /** Holds the CPU wakelock exactly when "Keep CPU awake" is on; called on start and whenever the switch moves. */

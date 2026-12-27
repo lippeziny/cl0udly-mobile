@@ -66,6 +66,10 @@ class RuntimeController(
     @Volatile private var process: Process? = null
     @Volatile private var stopRequested = false
     @Volatile private var installing = false
+    /** When the current server start/process began; used to leave a fresh server alone. */
+    @Volatile var startedAt = 0L
+        private set
+    private val supervising = kotlinx.coroutines.sync.Mutex()
 
     // what the app says about its repairs stays in the log, so a bug report shows them
     private val medic = Medic(paths.host("/root/.config/opencode"), paths.host("/root/.local/share/opencode"), File(app.filesDir, "settings-that-work"), paths::host, ::logLine)
@@ -109,6 +113,7 @@ class RuntimeController(
     }
 
     private fun came(version: String) {
+        startedAt = System.currentTimeMillis()
         state.value = RuntimeState.Running(version)
         prefs.opencodeVersion = version
         // asked once: when it can read its settings they are kept, when it can't, the request itself heals them
@@ -250,7 +255,10 @@ class RuntimeController(
     // ---------- run ----------
 
     suspend fun supervise() = withContext(Dispatchers.IO) {
+        supervising.withLock {
         stopRequested = false
+        planned = false
+        try {
         Storage.slimApt(paths)
         runCatching { Storage.tidy(paths) }
         Dns.watch(app, paths)
@@ -292,9 +300,10 @@ class RuntimeController(
             pb.environment().putAll(proot.env())
             val p = try { pb.start() } catch (e: Exception) {
                 state.value = RuntimeState.Crashed("Could not start proot: ${e.message}")
-                return@withContext
+                return@withLock
             }
             process = p
+            startedAt = System.currentTimeMillis()
             val listening = kotlinx.coroutines.CompletableDeferred<Unit>()
             val reader = launch {
                 runCatching { p.inputStream.bufferedReader().forEachLine { logLine(it); if (said.size < 400) said.add(it); if ("server listening on" in it) listening.complete(Unit) } }
@@ -375,7 +384,7 @@ class RuntimeController(
             } finally {
                 p.destroy()
                 if (p.isAlive) { runCatching { p.waitFor(3, TimeUnit.SECONDS) }; if (p.isAlive) p.destroyForcibly() }
-                process = null
+                if (process === p) { process = null; startedAt = 0L }
                 reader.cancel()
             }
             if (stopRequested) break
@@ -407,8 +416,16 @@ class RuntimeController(
             state.value = RuntimeState.Crashed("Server stopped (code $code). Restarting…")
             // don't give up: restart with a growing pause (up to 30 s) until the user stops the server
             delay((1500L * failures).coerceAtMost(30_000))
+            if (stopRequested) break
         }
-        state.value = RuntimeState.Stopped
+        if (state.value !is RuntimeState.NotInstalled && state.value !is RuntimeState.Installing && state.value !is RuntimeState.InstallFailed) state.value = RuntimeState.Stopped
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            stopRequested = true
+            process?.let { runCatching { kill(it) } }
+            if (state.value !is RuntimeState.NotInstalled && state.value !is RuntimeState.Installing) state.value = RuntimeState.Stopped
+            throw e
+        }
+        }
     }
 
     /**
@@ -515,8 +532,11 @@ class RuntimeController(
      * the watchdog's next minute.
      */
     fun checkNow() {
-        if (userStopped || state.value !is RuntimeState.Running) return
-        val p = process ?: return startServer()
+        if (userStopped || stopRequested || state.value !is RuntimeState.Running) return
+        val p = process ?: return
+        if (!p.isAlive) return
+        // just started: the watchdog and EventHub already give a fresh server time
+        if (System.currentTimeMillis() - startedAt < 45_000) return
         Graph.scope.launch(Dispatchers.IO) {
             // a server deep in a reply can be slow to answer: give it time, and never cut a reply that is
             // still running (that ended it with "All fibers interrupted"); the minute watchdog still catches a real hang
@@ -526,7 +546,8 @@ class RuntimeController(
                 if (i < 2) delay(2_000)
             }
             if (isWorking()) return@launch
-            if (process === p && p.isAlive) { logLine("Server did not answer after the app came back, restarting"); kill(p) } // i18n-ignore
+            if (userStopped || stopRequested || state.value !is RuntimeState.Running) return@launch
+            if (process === p && p.isAlive && System.currentTimeMillis() - startedAt >= 45_000) { logLine("Server did not answer after the app came back, restarting"); kill(p) } // i18n-ignore
         }
     }
 
@@ -538,7 +559,9 @@ class RuntimeController(
 
     fun requestStop() {
         stopRequested = true
-        process?.destroy()
+        val p = process
+        if (p != null) runCatching { p.destroy() }
+        if (state.value !is RuntimeState.NotInstalled && state.value !is RuntimeState.Installing) state.value = RuntimeState.Stopped
     }
 
     /** Start the server through a foreground service, otherwise Android kills the process in the background. */
@@ -547,13 +570,37 @@ class RuntimeController(
         if (!paths.localSupported) return
         if (s is RuntimeState.NotInstalled || s is RuntimeState.Installing || s is RuntimeState.InstallFailed) return
         userStopped = false
-        ContextCompat.startForegroundService(app, Intent(app, ServerService::class.java).setAction(ServerService.ACTION_START))
+        startedAt = System.currentTimeMillis()
+        try {
+            ContextCompat.startForegroundService(app, Intent(app, ServerService::class.java).setAction(ServerService.ACTION_START))
+        } catch (e: IllegalStateException) {
+            logLine("Could not start the server service: ${e.javaClass.simpleName} ${e.message ?: ""}") // i18n-ignore
+            android.util.Log.w("ocm-runtime", "start service failed", e)
+        } catch (e: SecurityException) {
+            logLine("Could not start the server service: ${e.javaClass.simpleName} ${e.message ?: ""}") // i18n-ignore
+            android.util.Log.w("ocm-runtime", "start service failed", e)
+        }
+    }
+
+    /**
+     * Kills the current proot process so the running supervisor starts it again in place. Does not touch the
+     * foreground service: stopService()/startService() fail or cascade when the app is in the background.
+     */
+    fun restartServerInPlace(reason: String) {
+        if (userStopped || stopRequested) return
+        if (state.value !is RuntimeState.Running) return
+        val p = process ?: return
+        if (!p.isAlive) return
+        planned = true
+        state.value = RuntimeState.Starting
+        logLine("Restarting the server in place: $reason") // i18n-ignore
+        Graph.scope.launch(Dispatchers.IO) { runCatching { kill(p) } }
     }
 
     fun stopServer() {
         userStopped = true
         requestStop()
-        app.stopService(Intent(app, ServerService::class.java))
+        runCatching { app.stopService(Intent(app, ServerService::class.java)) }
         if (state.value !is RuntimeState.NotInstalled) state.value = RuntimeState.Stopped
         Graph.scope.launch(Dispatchers.IO) { delay(3_000); if (userStopped && process == null) runCatching { killStray() } }
     }

@@ -416,7 +416,8 @@
 
         <service
             android:name=".runtime.ServerService"
-            android:exported="false" />
+            android:exported="false"
+            android:stopWithTask="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
