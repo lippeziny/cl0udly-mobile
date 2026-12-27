@@ -63,7 +63,7 @@ object RemoteShare {
     @Volatile private var running = false
     @Volatile private var lastError = ""
 
-    private data class ShareTask(
+    data class ShareTask(
         val id: String,
         val prompt: String,
         val sender: String,
