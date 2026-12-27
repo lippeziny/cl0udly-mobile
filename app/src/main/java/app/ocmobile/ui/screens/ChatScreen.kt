@@ -469,7 +469,6 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                                 modifier = Modifier.clip(Oc.round(8.dp)).clickable { nav.push(app.ocmobile.ui.Route.Mascot) }.padding(vertical = 4.dp),
                             )
                             retries[id]?.let { RetryCard(it, nav, onStop = { Graph.scope.launch { runCatching { Graph.chats.stop(id) } } }) }
-                            app.ocmobile.ui.components.EgressChatCard(id) { nav.push(app.ocmobile.ui.Route.Egress) }
                             val stall = Graph.chats.stalled.collectAsState().value[id]
                             if (stall != null && !busy && !sendingNow) StallCard(stall, onAgain = {
                                 Graph.chats.stalled.value = Graph.chats.stalled.value - id
@@ -534,6 +533,7 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                     if (megaLive) app.ocmobile.ui.mega.MegaPauseButton(id) else app.ocmobile.ui.components.UsageRing(chat, nav, bare = joined)
+                    app.ocmobile.ui.components.EgressRing(nav, bare = joined)
                     if (!incognito) {
                         // no title over the chat: rename, pin, memory, changes, fork, compact, archive and delete live here
                         Box {

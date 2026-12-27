@@ -875,20 +875,10 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 try {
                     val ok = Egress.rotate(id)
                     if (!ok) {
-                        toasts.tryEmit("Could not get a new IP, trying another model")
                         fellBack = true
                         return@launch
                     }
                     rotateTimes.addLast(System.currentTimeMillis())
-                    val st = Egress.state.value
-                    val ip = st.ip
-                    toasts.tryEmit(
-                        when {
-                            ip.isBlank() -> "New IP — trying again"
-                            st.clean == true -> "Clean IP $ip — trying again"
-                            else -> "New IP $ip — trying again"
-                        }
-                    )
                     while (true) {
                         val ids = synchronized(limitWaiting) {
                             if (limitWaiting.isEmpty()) { limitRunning.set(false); emptyList() }
@@ -897,11 +887,10 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                         if (ids.isEmpty()) break
                         ids.forEach { waiting ->
                             runCatching { resumeOnNewIp(waiting) }
-                                .onFailure { toasts.tryEmit(it.message ?: "Could not retry after the new IP") }
                         }
                     }
                 } catch (e: Exception) {
-                    toasts.tryEmit(e.message ?: "Could not rotate the IP")
+                    addLog(e.message)
                 } finally {
                     switching = false
                     if (fellBack) {

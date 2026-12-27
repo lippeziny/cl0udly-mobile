@@ -379,6 +379,9 @@ class Prefs(ctx: Context) {
     /** Last verified exit route, so the IP survives closing and reopening the app. */
     var egressCache by str("egress_cache", "")
 
+    /** Estimated consumption of the free-model limit for the current exit IP. */
+    var egressLimit by str("egress_limit", "")
+
     /** The Mobile TK direct-mode agent was installed and picked once. */
     var jailbreakSeeded by bool("jailbreak_seeded", false)
 

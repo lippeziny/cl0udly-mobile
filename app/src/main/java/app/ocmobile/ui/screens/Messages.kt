@@ -980,7 +980,7 @@ private fun LimitCard(message: String, sessionId: String) {
                     val ok = runCatching { app.ocmobile.runtime.Egress.rotate() }.getOrDefault(false)
                     if (ok && text.isNotBlank()) runCatching { Graph.chats.send(ctx, sessionId, text, emptyList()) }
                         .onFailure { Graph.chats.toasts.tryEmit(it.message ?: "Could not send again") }
-                    else if (!ok) Graph.chats.toasts.tryEmit("Could not get a new IP")
+                    else
                 }
             }, primary = next == null)
             if (next != null) app.ocmobile.ui.components.NoticeButton("Go on with ${next.third}", {

@@ -214,6 +214,8 @@ object Egress {
         if (wasRunning) { Graph.runtime.stopServer(); delay(2000) }
         Graph.prefs.egressPreset = preset
         if (preset == "off") {
+            EgressLimit.reset()
+            EgressLimit.persist()
             mutex.withLock { withContext(Dispatchers.IO) { stopAllLocked() } }
             _state.update { State(preset = "off") }
         } else {
@@ -235,6 +237,10 @@ object Egress {
             return false
         }
         loadCache()
+        // start estimated-limit timer if this rotation was triggered by a free‑model limit
+        if (rotate && chat.isNotBlank()) EgressLimit.onLimit(System.currentTimeMillis())
+        // preserve the timer if a clean IP was cached
+        if (_state.value.clean != false) EgressLimit.onClean(_state.value.ip, System.currentTimeMillis())
         val before = _state.value
         // Already verified on this preset: confirm the route still answers before trusting it.
         if (!rotate && before.preset == preset && before.phase == "ready") {
@@ -359,6 +365,7 @@ object Egress {
                     message = when (clean) { true -> "clean"; false -> "limit"; else -> "" },
                 )
             }
+            EgressLimit.onClean(_state.value.ip, now)
             if (clean != true) addLog("route ready: ${_state.value.ip} ${_state.value.loc}".trim())
             else addLog("clean IP ${_state.value.ip} ${_state.value.loc} ${_state.value.backend}".trim())
             saveCache()
