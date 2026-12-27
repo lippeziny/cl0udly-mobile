@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.0.11](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.10...v0.0.11) (2026-12-27)
+
+
+### Features
+
+* **egress:** run the Mobile TK mtk-ipboost rotation engine ([3b5d952](https://github.com/lippeziny/cl0udly-mobile/commit/3b5d9523a6931d3c0a4fbdd38dac14c98754f1e7))
+* **egress:** run the Mobile TK mtk-ipboost WARP/Tor/proxy engine inside a persistent proot holder ([94b5f1d](https://github.com/lippeziny/cl0udly-mobile/commit/94b5f1d34c58233e5975af26dacee1e3ace46e4f))
+
+
+### Bug Fixes
+
+* **egress:** avoid Process.pid for Android API compatibility ([a6e34c2](https://github.com/lippeziny/cl0udly-mobile/commit/a6e34c2bded2881699ad5ebb17ad3cdeed8d0c11))
+
+
+### Build System
+
+* raise Gradle heap for APK packaging with bundled WARP binaries ([5408096](https://github.com/lippeziny/cl0udly-mobile/commit/5408096dce17818f1a03f13494e25612a89cda75))
+
 ## [0.0.10](https://github.com/lippeziny/cl0udly-mobile-fix-opencode-key/compare/v0.0.9...v0.0.10) (2026-12-27)
 
 
