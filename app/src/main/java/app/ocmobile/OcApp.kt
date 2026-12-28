@@ -2,6 +2,7 @@ package app.ocmobile
 
 import app.ocmobile.data.Sync
 import app.ocmobile.data.BugReport
+import app.ocmobile.runtime.EgressLimit
 import app.ocmobile.runtime.OcUpdater
 import app.ocmobile.data.I18n
 import app.ocmobile.data.Integrations
@@ -68,7 +69,7 @@ object Graph {
         app = a
         BugReport.recordCrashes(a)
         prefs = Prefs(a)
-        app.ocmobile.runtime.EgressLimit.loadFromPrefs()
+        EgressLimit.loadFromPrefs()
         LangMaker.load()
         I18n.lang = prefs.language
         paths = RuntimePaths(a)
