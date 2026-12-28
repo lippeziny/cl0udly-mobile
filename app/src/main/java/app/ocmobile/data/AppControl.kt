@@ -92,6 +92,7 @@ object AppControl {
                 { if (it == "auto") "The agent will save facts about you without asking each time." else null }) { p.memorySave = it; Memory.sync() },
             switch("instructions", "Use custom instructions", "Instructions", { p.instructionsOn }) { p.instructionsOn = it },
             switch("model_per_chat", "Model per chat", "Models", { p.modelPerChat }) { p.modelPerChat = it },
+            switch("auto_switch_model", "Switch model automatically", "Models", { p.autoSwitchModel }) { p.autoSwitchModel = it },
             switch("continue_after_cut", "Continue after a cut-off", "Models", { p.autoContinue }) { p.autoContinue = it },
             switch("brief_replies", "Brief, and checks every step", "Team", { p.brainStyle }) { p.brainStyle = it; Brain.writeSettings() },
             choice("command_limit", "Time limit for commands", "Team", app.ocmobile.ui.screens.COMMAND_LIMITS, { p.commandMinutes }) { p.commandMinutes = it; Brain.writeSettings() },

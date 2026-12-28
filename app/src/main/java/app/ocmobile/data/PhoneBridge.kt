@@ -351,20 +351,18 @@ object PhoneBridge {
             },
             Tool(AppControl.SHOW, "Show a setting in the chat", "Show the user one of cl0udly's settings with its live switch, or a button to one of its screens, right in the chat. For \"where is…\" and \"how do I turn on…\".",
                 schema(listOf("what"), "what" to ("string" to "The setting's id or the screen's name"))) { a -> AppControl.show(a.s("what") ?: error("what is required")) },
-            Tool("schedule_task", "Schedule a task", "Create or update a scheduled task on the phone: at the chosen time cl0udly starts by itself, opens a new chat (in directory) and sends prompt to the agent. Use this whenever the user asks to run something later, every day or every week, or to change an existing scheduled task. Work out the prompt with the user first so the run knows exactly what to do. Pass id to change an existing task; use hour+minute or in_minutes; day for weekly uses Calendar.DAY_OF_WEEK (1 = Sunday … 7 = Saturday).",
+            Tool("schedule_task", "Schedule a task", "Create or update a scheduled task on this phone or a paired phone: at the chosen time cl0udly starts by itself, opens a new chat (in directory) and sends prompt to the agent. Use this whenever the user asks to run something later, every day or every week, or to change an existing scheduled task. Work out the prompt with the user first so the run knows exactly what to do. Pass id to change an existing task; use hour+minute or in_minutes; day for weekly uses Calendar.DAY_OF_WEEK (1 = Sunday … 7 = Saturday). Pass device (paired phone name/id) to schedule on that phone.",
                 schema(listOf("prompt"), "prompt" to ("string" to "Message to send when the task runs: complete instructions for that future run"),
                     "hour" to ("integer" to "Hour of the day, 0-23 (with minute)"), "minute" to ("integer" to "Minute of the hour, 0-59"),
                     "in_minutes" to ("integer" to "Run this many minutes from now instead of hour/minute (1-1440)"),
                     "repeat" to ("string" to "once (default), daily or weekly"), "day" to ("integer" to "For weekly: day of week, 1 = Sunday … 7 = Saturday"),
                     "title" to ("string" to "Short name (default: start of the prompt)"),
                     "directory" to ("string" to "Absolute folder for the chat opened by the task (default /root/chats)"),
-                    "id" to ("string" to "Existing task id to update instead of creating a new one"))) { a -> scheduleTask(a) },
-            Tool("list_scheduled_tasks", "List scheduled tasks", "List the phone's scheduled tasks: id, title, time, repeat/day, whether enabled, next time it runs, folder and prompt. Call it before changing or cancelling one when you don't know its id.", schema()) {
-                val list = Scheduler.tasks.value
-                if (list.isEmpty()) "No scheduled tasks." else list.joinToString("\n") { describeTask(it) }
-            },
-            Tool("cancel_scheduled_task", "Cancel a scheduled task", "Remove a scheduled task by id (or by its title). It stops running.",
-                schema(emptyList(), "id" to ("string" to "Task id, from list_scheduled_tasks or schedule_task"), "title" to ("string" to "Task title or part of it, when you don't have the id"))) { a -> cancelTask(a) },
+                    "id" to ("string" to "Existing task id to update instead of creating a new one"),
+                    "device" to ("string" to "Paired phone name/id/codename to schedule on (optional, default this phone)"))) { a -> scheduleTask(a) },
+            Tool("list_scheduled_tasks", "List scheduled tasks", "List scheduled tasks on this phone or a paired phone: id, title, time, repeat/day, whether enabled, next time it runs, folder and prompt. Pass device to list another phone's tasks.", schema(emptyList(), "device" to ("string" to "Paired phone name/id/codename (optional)"))) { a -> listScheduledTasks(a) },
+            Tool("cancel_scheduled_task", "Cancel a scheduled task", "Remove a scheduled task by id (or by its title). It stops running. Pass device to cancel on a paired phone.",
+                schema(emptyList(), "id" to ("string" to "Task id, from list_scheduled_tasks or schedule_task"), "title" to ("string" to "Task title or part of it, when you don't have the id"), "device" to ("string" to "Paired phone name/id/codename (optional)"))) { a -> cancelTask(a) },
             Tool("remote_devices", "Paired phones", "List the other phones paired with this phone and whether each is reachable now. Pair a phone in Remote devices → Add a phone.", schema()) { listRemoteDevices() },
             Tool("list_remote_phones", "Paired phones", "List the other phones paired with this phone and whether each is reachable now.", schema()) { listRemoteDevices() },
             Tool("remote_task", "Send a task to a phone", "Send a task to a paired phone. It runs there in a new chat with the Jailbreak agent; the phone's answer comes back here. Use wait=1 (the default) to wait for the answer, or wait=0 to return the task id at once and check it later with remote_result.",
@@ -479,19 +477,31 @@ object PhoneBridge {
     private val weekDayNames = arrayOf("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
     private fun dayLabel(day: Int): String = weekDayNames.getOrElse(day - 1) { "day $day" }
 
-    private fun describeTask(t: ScheduledTask): String {
-        val time = String.format(Locale.US, "%02d:%02d", t.hour, t.minute)
-        val whenPart = when {
-            t.repeat == "weekly" -> "weekly on ${dayLabel(t.day)} at $time"
-            t.repeat == "daily" -> "daily at $time"
-            else -> "once at $time"
-        }
-        val next = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(Scheduler.nextTime(t)))
-        val enabled = if (t.enabled) "enabled" else "disabled"
-        return "${t.id} | ${t.title} | $whenPart | next: $next | $enabled | dir: ${t.directory}\nprompt: ${t.prompt}"
+        private fun describeTask(t: ScheduledTask, where: String = "this phone"): String {
+        val when_ = "%02d:%02d".format(t.hour, t.minute)
+        val rep = when (t.repeat) { "daily" -> "every day"; "weekly" -> "every week (day ${t.day})"; else -> "once" }
+        val next = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(Scheduler.nextTime(t)))
+        val on = if (t.enabled) "enabled" else "disabled"
+        return "[${t.id}] ${t.title} — $when_, $rep, $on, next: $next, dir: ${t.directory}, on: $where\n${t.prompt}"
     }
 
-    private suspend fun scheduleTask(a: JsonObject): String {
+    private fun resolvePeerDevice(hint: String?): Peer? {
+        val want = hint?.trim().orEmpty()
+        if (want.isBlank()) return null
+        val peers = PairedPhones.peers.value
+        val p = peers.firstOrNull { it.id == want || it.name.equals(want, true) || it.codename.equals(want, true) }
+            ?: peers.firstOrNull { want.isNotBlank() && (it.name.contains(want, true) || it.label.contains(want, true)) }
+        return p ?: error("No paired phone matches '$want'")
+    }
+
+    private suspend fun listScheduledTasks(a: JsonObject): String {
+        val peer = resolvePeerDevice(a.s("device"))
+        val list = if (peer == null) Scheduler.tasks.value else RemoteChats.schedules(peer)
+        val where = peer?.label ?: "this phone"
+        return if (list.isEmpty()) "No scheduled tasks on $where." else list.joinToString("\n") { describeTask(it, where) }
+    }
+
+private suspend fun scheduleTask(a: JsonObject): String {
         val prompt = a.s("prompt")?.trim().orEmpty()
         if (prompt.isEmpty()) error("prompt is required")
         val id = a.s("id")?.trim().orEmpty()
@@ -538,24 +548,29 @@ object PhoneBridge {
             lastRun = existing?.lastRun ?: 0,
             day = day,
         )
-        Scheduler.upsert(ctx, task)
-        return (if (existing != null) "Updated scheduled task. " else "Scheduled task created. ") + describeTask(task)
+        if (peer == null) {
+            Scheduler.upsert(ctx, task)
+            return (if (existing != null) "Updated scheduled task. " else "Scheduled task created. ") + describeTask(task, "this phone")
+        }
+        val saved = RemoteChats.upsertSchedule(peer, task)
+        return (if (existing != null) "Updated scheduled task on ${peer.label}. " else "Scheduled task created on ${peer.label}. ") + describeTask(saved, peer.label)
     }
 
-    private fun cancelTask(a: JsonObject): String {
+    private suspend fun cancelTask(a: JsonObject): String {
+        val peer = resolvePeerDevice(a.s("device"))
         val id = a.s("id")?.trim().orEmpty()
         val title = a.s("title")?.trim().orEmpty()
         if (id.isEmpty() && title.isEmpty()) error("id or title is required")
-        val list = Scheduler.tasks.value
+        val list = if (peer == null) Scheduler.tasks.value else RemoteChats.schedules(peer)
         val match = when {
             id.isNotEmpty() -> list.filter { it.id == id }
             else -> list.filter { it.title.contains(title, ignoreCase = true) }
         }
-        if (match.isEmpty()) error("No scheduled task matched")
+        if (match.isEmpty()) error("No scheduled task matched on ${peer?.label ?: "this phone"}")
         if (match.size > 1) error("More than one task matched: " + match.joinToString(", ") { "${it.id} (${it.title})" } + ". Pass the id.")
         val t = match.first()
-        Scheduler.remove(ctx, t.id)
-        return "Cancelled scheduled task: ${t.title} (${t.id})"
+        if (peer == null) Scheduler.remove(ctx, t.id) else RemoteChats.removeSchedule(peer, t.id)
+        return "Cancelled scheduled task on ${peer?.label ?: "this phone"}: ${t.title} (${t.id})"
     }
 
     // ---------- implementations ----------

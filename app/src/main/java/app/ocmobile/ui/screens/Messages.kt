@@ -230,7 +230,11 @@ fun AssistantBlock(m: ChatMessage, last: Boolean, onImage: (String) -> Unit, onL
         "card" -> Modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(Oc.round(18.dp)).background(c.surface).border(1.dp, c.border, Oc.round(18.dp)).padding(14.dp)
         else -> Modifier.fillMaxWidth().padding(horizontal = 20.dp)
     }
-    val textAll = app.ocmobile.ui.components.NextSteps.strip(parts.filter { it.type == "text" }.joinToString("\n\n") { it.text })
+    val partsKey = parts.size * 31 + parts.fold(0) { a, p -> a * 31 + System.identityHashCode(p.raw) }
+    // the copy/share text is only needed once the reply ends; skip the regex work while it streams
+    val textAll = if (info.time.completed == null) "" else remember(partsKey, info.time.completed) {
+        app.ocmobile.ui.components.NextSteps.strip(parts.filter { it.type == "text" }.joinToString("\n\n") { it.text })
+    }
     val boxed = look.reply != "plain"
     @Composable fun Actions() {
         // the buttons under a reply slide out smoothly instead of jerking the chat when the reply ends
@@ -285,10 +289,14 @@ fun AssistantBlock(m: ChatMessage, last: Boolean, onImage: (String) -> Unit, onL
         }
         // Like in Claude: consecutive steps (thoughts, commands, reads) as one line "Thought, ran 2 commands ›"
         // the agent rewrites its plan at every step: only the last version stays in the reply, not "Plan 0/3, 1/3, 3/3"
-        val segments = remember(parts.size, parts.fold(0) { a, p -> a * 31 + System.identityHashCode(p.raw) }) { segment(lastPlanOnly(parts)) }
+        val segments = remember(partsKey) { segment(lastPlanOnly(parts)) }
         // the session isn't running anymore (the server stopped mid-step): don't spin the icon forever
-        val busyNow = Graph.chats.statuses.collectAsState().value.containsKey(info.sessionID)
-        val running = last && info.time.completed == null && busyNow
+        // only the last unfinished reply watches the status map, and only for its own session
+        val running = if (last && info.time.completed == null) {
+            val statuses = Graph.chats.statuses.collectAsState()
+            val busyNow by remember(info.sessionID) { androidx.compose.runtime.derivedStateOf { statuses.value.containsKey(info.sessionID) } }
+            busyNow
+        } else false
         segments.forEachIndexed { si, seg ->
           // a piece that turns up while the reply runs fades in, instead of popping into place and shoving the rest
           androidx.compose.runtime.key(seg[0].id) { SoftIn(running) {
@@ -703,7 +711,7 @@ fun ToolCard(p: Part, onImage: (String) -> Unit) {
 private fun LiveTerminal(command: String, output: String, inset: Boolean = true) {
     val c = Oc.c
     val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "cursor")
-    val blink by t.animateFloat(1f, 0f, androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(530, easing = androidx.compose.animation.core.LinearEasing), androidx.compose.animation.core.RepeatMode.Reverse), label = "blink")
+    val blink = t.animateFloat(1f, 0f, androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(530, easing = androidx.compose.animation.core.LinearEasing), androidx.compose.animation.core.RepeatMode.Reverse), label = "blink")
     val lines = remember(output) { output.trimEnd().lines().takeLast(10).map { it.take(400) } }
     Column(
         Modifier.fillMaxWidth().then(if (inset) Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp) else Modifier).clip(Oc.round(14.dp)).background(c.codeBg)
@@ -711,7 +719,7 @@ private fun LiveTerminal(command: String, output: String, inset: Boolean = true)
     ) {
         Text("$ " + command.lineSequence().first().take(200), color = c.link, fontFamily = Oc.mono, fontSize = 12.sp, softWrap = false)
         if (output.isNotBlank()) lines.forEach { Text(it.ifEmpty { " " }, color = c.text, fontFamily = Oc.mono, fontSize = 12.sp, softWrap = false) }
-        Box(Modifier.padding(top = 2.dp).size(width = 7.dp, height = 13.dp).background(c.text.copy(alpha = if (blink > 0.5f) 0.9f else 0f)))
+        Box(Modifier.padding(top = 2.dp).size(width = 7.dp, height = 13.dp).graphicsLayer { alpha = if (blink.value > 0.5f) 0.9f else 0f }.background(c.text))
     }
 }
 

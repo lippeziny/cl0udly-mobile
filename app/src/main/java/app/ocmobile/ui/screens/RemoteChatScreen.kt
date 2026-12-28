@@ -51,6 +51,7 @@ import app.ocmobile.ui.components.SmallButton
 import app.ocmobile.ui.components.Txt
 import app.ocmobile.ui.theme.Ic
 import app.ocmobile.ui.theme.Oc
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -108,8 +109,9 @@ fun RemoteSessionRow(s: RemoteSession, reachable: Boolean?, modifier: Modifier =
 fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
     val c = Oc.c
     val peers by PairedPhones.peers.collectAsState()
-    val reach by RemoteChats.reachable.collectAsState()
+    val reach = RemoteChats.reachable.collectAsState()
     val peer = peers.firstOrNull { it.id == r.peerId }
+    val peerReach by remember(peer?.id) { androidx.compose.runtime.derivedStateOf { peer?.id?.let { reach.value[it] } } }
     val scope = rememberCoroutineScope()
     var title by remember { mutableStateOf("") }
     var directory by remember { mutableStateOf("") }
@@ -121,21 +123,26 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
     var tick by remember { mutableStateOf(0) }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(r.peerId, r.sessionId, tick) {
-        var dir = directory.ifBlank { CHAT_DIR }
-        while (isActive) {
-            try {
-                val t = RemoteChats.transcript(r.peerId, r.sessionId, dir)
-                dir = t.directory.ifBlank { dir }
-                directory = dir
-                if (t.title.isNotBlank()) title = t.title
-                busy = t.busy
-                messages = t.messages
-                error = null
-            } catch (e: Exception) {
-                error = e.message ?: "Can't reach that phone"
+    val life = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    // polls only while on screen: stops in background and refreshes at once when resumed
+    LaunchedEffect(r.peerId, r.sessionId, tick, life) {
+        life.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            var dir = directory.ifBlank { CHAT_DIR }
+            while (isActive) {
+                try {
+                    val t = RemoteChats.transcript(r.peerId, r.sessionId, dir)
+                    dir = t.directory.ifBlank { dir }
+                    if (directory != dir) directory = dir
+                    if (t.title.isNotBlank() && title != t.title) title = t.title
+                    busy = t.busy
+                    // only reassign when something changed, so an unchanged poll does not recompose the list
+                    if (messages != t.messages) messages = t.messages
+                    error = null
+                } catch (e: Exception) {
+                    error = e.message ?: "Can't reach that phone"
+                }
+                delay(if (busy) 1000 else 3000)
             }
-            delay(if (busy) 1000 else 3000)
         }
     }
 
@@ -171,7 +178,7 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
                 }
             }
         }
-        val offline = error != null || (peer != null && reach[peer.id] == false)
+        val offline = error != null || peerReach == false
         if (offline) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).clip(Oc.round(12.dp))

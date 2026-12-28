@@ -22,11 +22,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,8 +39,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.ocmobile.Graph
+import app.ocmobile.data.PairedPhones
+import app.ocmobile.data.Peer
+import app.ocmobile.data.RemoteChats
+import app.ocmobile.data.RemoteScheduled
 import app.ocmobile.data.ScheduledTask
 import app.ocmobile.data.Scheduler
+import kotlinx.coroutines.launch
 import app.ocmobile.ui.Nav
 import app.ocmobile.ui.components.sheetCard
 import app.ocmobile.ui.components.EmptyState
@@ -61,13 +68,23 @@ fun ScheduledScreen(nav: Nav, onMenu: () -> Unit) {
     val c = Oc.c
     val ctx = LocalContext.current
     val tasks by Scheduler.tasks.collectAsState()
+    val peers by PairedPhones.peers.collectAsState()
     var edit by remember { mutableStateOf<ScheduledTask?>(null) }
+    var editPeer by remember { mutableStateOf<RemoteScheduled?>(null) }
     var creating by remember { mutableStateOf(false) }
+    var remote by remember { mutableStateOf<List<RemoteScheduled>>(emptyList()) }
+    val scope = rememberCoroutineScope()
+    fun refreshRemote() {
+        scope.launch {
+            remote = peers.flatMap { p -> runCatching { RemoteChats.schedules(p) }.getOrDefault(emptyList()).map { RemoteScheduled(p, it) } }
+        }
+    }
+    LaunchedEffect(peers) { refreshRemote() }
 
     Box(Modifier.fillMaxSize().screenBackdrop("ScheduledScreen1")) {
         Column(Modifier.fillMaxSize()) {
             TopBar("Scheduled tasks", left = { app.ocmobile.ui.components.MenuBtn(onMenu) })
-            if (tasks.isEmpty()) {
+            if (tasks.isEmpty() && remote.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     EmptyState(Ic.Clock2, "No scheduled tasks yet", "Run a prompt on a schedule, like a daily summary of your project.")
                 }
@@ -75,7 +92,7 @@ fun ScheduledScreen(nav: Nav, onMenu: () -> Unit) {
                 items(tasks, key = { it.id }) { t -> Box(Modifier.animateItem(fadeInSpec = tween(Mo.SMALL, easing = Mo.Out), placementSpec = tween(Mo.MEDIUM, easing = Mo.Out), fadeOutSpec = tween(Mo.TAP, easing = Mo.Out))) {
                     Row(
                         Modifier.fillMaxWidth().sheetCard()
-                            .tap(scale = 0.985f) { edit = t }.padding(20.dp),
+                            .tap(scale = 0.985f) { editPeer = null; edit = t }.padding(20.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
@@ -86,6 +103,23 @@ fun ScheduledScreen(nav: Nav, onMenu: () -> Unit) {
                         OcSwitch(t.enabled) { Scheduler.upsert(ctx, t.copy(enabled = it)) }
                     }
                 }}
+                if (remote.isNotEmpty()) {
+                    item { Txt("On paired phones", Modifier.padding(start = 4.dp, top = 6.dp), size = 14.sp, color = c.textDim) }
+                    items(remote, key = { "r:" + it.peer.id + ":" + it.task.id }) { r -> Box(Modifier.animateItem(fadeInSpec = tween(Mo.SMALL, easing = Mo.Out), placementSpec = tween(Mo.MEDIUM, easing = Mo.Out), fadeOutSpec = tween(Mo.TAP, easing = Mo.Out))) {
+                        Row(
+                            Modifier.fillMaxWidth().sheetCard()
+                                .tap(scale = 0.985f) { editPeer = r; edit = r.task }.padding(20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Txt(r.task.title, size = 19.sp, maxLines = 1)
+                                Spacer(Modifier.height(4.dp))
+                                Txt("%02d:%02d, %s · %s".format(r.task.hour, r.task.minute, app.ocmobile.data.I18n.t(when (r.task.repeat) { "daily" -> "every day"; "weekly" -> "every week"; else -> "once" }), r.peer.label), raw = true, size = 16.sp, color = c.textDim)
+                            }
+                            OcSwitch(r.task.enabled) { v -> scope.launch { runCatching { RemoteChats.upsertSchedule(r.peer, r.task.copy(enabled = v)) }; refreshRemote() } }
+                        }
+                    }}
+                }
             }
             Txt("At its time a task starts the server by itself. If it can't run, a notification says so.", Modifier.padding(horizontal = 24.dp).padding(bottom = 100.dp), size = 13.sp, color = c.textDim)
         }
@@ -94,8 +128,9 @@ fun ScheduledScreen(nav: Nav, onMenu: () -> Unit) {
             Pill("New task", { creating = true }, icon = Ic.Plus)
         }
     }
-    if (creating) TaskSheet(null) { creating = false }
-    edit?.let { t -> TaskSheet(t) { edit = null } }
+    val done = { edit = null; editPeer = null; creating = false; refreshRemote() }
+    if (creating) TaskSheet(null, null, peers, done)
+    edit?.let { t -> TaskSheet(t, editPeer?.peer, peers, done) }
 }
 
 /** Opens a new chat with the agent to design a task together: the agent creates or updates it with the scheduling tools. */
@@ -110,8 +145,10 @@ private fun askAi(task: ScheduledTask?) {
 }
 
 @Composable
-private fun TaskSheet(task: ScheduledTask?, onDismiss: () -> Unit) {
+private fun TaskSheet(task: ScheduledTask?, peer: Peer?, peers: List<Peer>, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var target by remember { mutableStateOf(peer?.id ?: "") }
     var title by remember { mutableStateOf(task?.title ?: "") }
     var prompt by remember { mutableStateOf(task?.prompt ?: "") }
     var hour by remember { mutableStateOf((task?.hour ?: 9).toString()) }
@@ -122,6 +159,10 @@ private fun TaskSheet(task: ScheduledTask?, onDismiss: () -> Unit) {
         Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OcTextField(title, { title = it }, placeholder = "Name")
             OcTextField(prompt, { prompt = it }, placeholder = "What should OpenCode do?", singleLine = false, minLines = 3)
+            if (peers.isNotEmpty()) {
+                Txt("Runs on", size = 14.sp, color = c.textDim)
+                Segmented(listOf("" to "This phone") + peers.map { it.id to it.label }, target, { target = it }, Modifier.fillMaxWidth())
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Txt("Time", Modifier.weight(1f), size = 17.sp)
                 OcTextField(hour, { hour = it.filter(Char::isDigit).take(2) }, Modifier.width(70.dp))
@@ -148,19 +189,24 @@ private fun TaskSheet(task: ScheduledTask?, onDismiss: () -> Unit) {
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 if (task != null) {
-                    SmallButton("Delete", { Scheduler.remove(ctx, task.id); onDismiss() }, danger = true)
-                    SmallButton("Ask AI", { askAi(task); onDismiss() })
+                    SmallButton("Delete", {
+                        if (peer == null) Scheduler.remove(ctx, task.id) else scope.launch { runCatching { RemoteChats.removeSchedule(peer, task.id) } }
+                        onDismiss()
+                    }, danger = true)
+                    if (peer == null) SmallButton("Ask AI", { askAi(task); onDismiss() })
                 }
                 Spacer(Modifier.weight(1f))
                 SmallButton("Save", {
                     if (prompt.isBlank()) return@SmallButton
-                    Scheduler.upsert(ctx, ScheduledTask(
+                    val saved = ScheduledTask(
                         task?.id ?: java.util.UUID.randomUUID().toString().take(8), title.ifBlank { prompt.take(30) }, prompt.trim(),
                         task?.directory ?: (if (Graph.devices.isRemote) Graph.prefs.currentDir else app.ocmobile.data.CHAT_DIR), (hour.toIntOrNull() ?: 9).coerceIn(0, 23), (minute.toIntOrNull() ?: 0).coerceIn(0, 59), repeat,
                         // what editing doesn't change: the folder of a project's task was lost, and a paused one started again
                         enabled = task?.enabled != false || repeat != task.repeat, lastRun = task?.lastRun ?: 0, day = if (repeat == "weekly") day else 0,
-                    ))
-                    onDismiss()
+                    )
+                    val targetPeer = peers.firstOrNull { it.id == target }
+                    if (targetPeer == null) Scheduler.upsert(ctx, saved) else scope.launch { runCatching { RemoteChats.upsertSchedule(targetPeer, saved) }; onDismiss() }
+                    if (targetPeer == null) onDismiss()
                 }, filled = true)
             }
         }

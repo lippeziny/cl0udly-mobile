@@ -307,6 +307,8 @@ class Prefs(ctx: Context) {
     var variant by str("model_variant", "")
     /** Each chat remembers its model (ChatModels); off: one model for all chats. */
     var modelPerChat by bool("model_per_chat", true)
+    /** A free model hit its limit or stopped answering: go on with another one by itself; off: keep the model and show the limit. */
+    var autoSwitchModel by bool("auto_switch_model", true)
     var autoContinue by bool("auto_continue", true)
     /** The model picked last, provider<tab>model<tab>variant: what a new chat starts with. */
     var defaultModel by str("default_model", "")

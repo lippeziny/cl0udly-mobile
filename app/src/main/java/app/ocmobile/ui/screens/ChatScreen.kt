@@ -101,14 +101,18 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
     val here = remember { booleanArrayOf(true) }
     DisposableEffect(Unit) { here[0] = true; onDispose { here[0] = false } }
     val chat = remember(id) { hub.chat(id) }
-    val sessions by hub.sessions.collectAsState()
-    val statuses by hub.statuses.collectAsState()
-    val retries by hub.retries.collectAsState()
-    val perms by hub.permissions.collectAsState()
-    val questions by hub.questions.collectAsState()
-    val session = sessions.firstOrNull { it.id == id } ?: hub.session(id)
+    val statusesState = hub.statuses.collectAsState()
+    val retriesState = hub.retries.collectAsState()
+    val permsState = hub.permissions.collectAsState()
+    val questionsState = hub.questions.collectAsState()
+    val allSessionsState = hub.allSessions.collectAsState()
     val incognito = hub.isIncognito(id)
-    val busy = statuses[id] == "busy" || statuses[id] == "retry"
+    // derived: other sessions' status/requests no longer recompose this whole screen
+    val busy by remember(id) { androidx.compose.runtime.derivedStateOf { val s = statusesState.value[id]; s == "busy" || s == "retry" } }
+    val retrying by remember(id) { androidx.compose.runtime.derivedStateOf { statusesState.value[id] == "retry" } }
+    val myRetry by remember(id) { androidx.compose.runtime.derivedStateOf { retriesState.value[id] } }
+    val myPerm by remember(id) { androidx.compose.runtime.derivedStateOf { permsState.value.firstOrNull { it.sessionID == id } ?: permsState.value.firstOrNull { p -> allSessionsState.value[p.sessionID]?.parentID == id } } }
+    val myQuestion by remember(id) { androidx.compose.runtime.derivedStateOf { questionsState.value.firstOrNull { it.sessionID == id } } }
     // a Mega search: the planet and the page cards while it searches, the planet behind the report after
     val megaRun = if (app.ocmobile.data.MegaSearch.isMega(id)) app.ocmobile.data.MegaSearch.run(id) else null
     val megaLive = megaRun?.phase.let { it == app.ocmobile.data.MegaSearch.Phase.Search || it == app.ocmobile.data.MegaSearch.Phase.Paused }
@@ -457,7 +461,7 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                                 Txt(if (outcome.ok) "Done" else "That didn't work", size = 15.sp, color = c.textDim)
                             }
                             // at work with a plan: the plan itself says what is going on, the cloud stands at the step in hand
-                            val work = if (statuses[id] == "retry") app.ocmobile.ui.components.Work.Wait else workKind(chat.messages.lastOrNull())
+                            val work = if (retrying) app.ocmobile.ui.components.Work.Wait else workKind(chat.messages.lastOrNull())
                             val planning = busy && Graph.prefs.planPlace != "line" && planFresh(chat) && chat.todos.count { it.status != "cancelled" } >= 2
                             if (planning) app.ocmobile.ui.components.PlanList(chat.todos, work, Modifier.padding(top = 6.dp, bottom = 10.dp))
                             else if (busy) app.ocmobile.ui.components.ThinkingIndicator(
@@ -469,7 +473,7 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                                 "Play with cl0udly while you wait ›", size = 13.sp, color = c.textDim,
                                 modifier = Modifier.clip(Oc.round(8.dp)).clickable { nav.push(app.ocmobile.ui.Route.Mascot) }.padding(vertical = 4.dp),
                             )
-                            retries[id]?.let { RetryCard(it, nav, onStop = { Graph.scope.launch { runCatching { Graph.chats.stop(id) } } }) }
+                            myRetry?.let { RetryCard(it, nav, onStop = { Graph.scope.launch { runCatching { Graph.chats.stop(id) } } }) }
                             val stall = Graph.chats.stalled.collectAsState().value[id]
                             if (stall != null && !busy && !sendingNow) StallCard(stall, onAgain = {
                                 Graph.chats.stalled.value = Graph.chats.stalled.value - id
@@ -597,9 +601,6 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
         // the input steps aside while you search: with the keyboard up there would be hardly any chat left
         if (find == null) Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { bottomPad = with(dens) { it.height.toDp() } }) {
             // the chat's own requests first, then its helpers' (they would wait unseen otherwise)
-            val allS by hub.allSessions.collectAsState()
-            val myPerm = perms.firstOrNull { it.sessionID == id } ?: perms.firstOrNull { p -> allS[p.sessionID]?.parentID == id }
-            val myQuestion = questions.firstOrNull { it.sessionID == id }
             if (app.ocmobile.data.Rewind.undone[id] == true && editing == null) Row(
                 Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(Oc.round(18.dp)).background(c.surface).padding(start = 16.dp, top = 4.dp, bottom = 4.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -788,7 +789,7 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
     }
 
     if (rename) {
-        var t by remember { mutableStateOf(session?.title.orEmpty()) }
+        var t by remember { mutableStateOf((hub.sessions.value.firstOrNull { it.id == id } ?: hub.session(id))?.title.orEmpty()) }
         OcDialog("Rename session", { rename = false }, "Save", {
             rename = false
             scope.launch { runCatching { Graph.api.renameSession(id, chat.directory, t) } }

@@ -9,7 +9,9 @@ import org.json.JSONObject
 /**
  * Estimated consumption of the free-model limit for the current exit IP.
  *
- * The estimate is time-based: the average lifetime of recent exit IPs that ended on a limit.
+ * The estimate is time-based and adapts to observed IP lifetimes:
+ * when an IP lasted longer than estimated, the estimate grows a bit;
+ * when it lasted less, it shrinks.
  * The UI reads `EgressLimit.state` (StateFlow) to drive a progress ring:
  *   - fills over time toward 100 %,
  *   - 100 % + blinking when the free-model limit actually hits,
@@ -21,6 +23,7 @@ object EgressLimit {
     private const val MIN_LIFETIME_MS = 30_000L
     private const val MIN_SAMPLE_MS = 60_000L
     private const val MAX_SAMPLE_MS = 21_600_000L
+    private const val ADAPT = 0.35f
 
     data class State(
         val limited: Boolean = false,
@@ -61,8 +64,11 @@ object EgressLimit {
             if (s.limited) return
             val lifetime = now - s.startedAt
             val next = if (s.ip.isNotBlank() && s.startedAt > 0L && lifetime >= MIN_LIFETIME_MS) {
-                val samples = (s.samples + lifetime).takeLast(MAX_SAMPLES)
-                s.copy(limited = true, samples = samples, avgMs = averageOf(samples))
+                val observed = lifetime.coerceIn(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
+                val samples = (s.samples + observed).takeLast(MAX_SAMPLES)
+                val base = if (s.avgMs <= 0L) DEFAULT_MS else s.avgMs
+                val avg = (base + ((observed - base) * ADAPT).toLong()).coerceIn(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
+                s.copy(limited = true, samples = samples, avgMs = avg)
             } else {
                 s.copy(limited = true)
             }
@@ -112,11 +118,13 @@ object EgressLimit {
                 }
             }
             val kept = samples.takeLast(MAX_SAMPLES)
+            val avg = o.optLong("avgMs", 0L).takeIf { it > 0 }?.coerceIn(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
+                ?: averageOf(kept)
             _state.value = State(
                 limited = o.optBoolean("limited", false),
                 ip = o.optString("ip", ""),
                 startedAt = o.optLong("startedAt", 0L),
-                avgMs = averageOf(kept),
+                avgMs = avg,
                 samples = kept,
             )
         }
@@ -135,6 +143,7 @@ object EgressLimit {
                 .put("ip", s.ip)
                 .put("startedAt", s.startedAt)
                 .put("limited", s.limited)
+                .put("avgMs", s.avgMs)
                 .put("samples", arr)
                 .toString()
         }

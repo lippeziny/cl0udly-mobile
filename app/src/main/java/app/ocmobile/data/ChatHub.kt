@@ -156,7 +156,10 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     /** Tasks cut off when the server stopped: the chat offers to continue or cancel. */
     val interrupted = MutableStateFlow(prefs.interruptedIds.split(',').filter { it.isNotBlank() }.toSet())
 
-    private fun saveBusy() { prefs.busyIds = statuses.value.filterValues { it != "idle" }.keys.joinToString(",") }
+    private fun saveBusy() {
+        val ids = statuses.value.filterValues { it != "idle" }.keys.joinToString(",")
+        if (prefs.busyIds != ids) prefs.busyIds = ids
+    }
 
     fun dismissInterrupted(id: String) {
         interrupted.update { it - id }
@@ -464,10 +467,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
 
     // ---------- sending ----------
 
+    private val editsAllowed = setOf("edit", "write", "patch", "multiedit", "read", "list", "glob", "grep", "todowrite", "todoread")
+
     /** What the current mode allows without asking. */
     fun autoAllows(permission: String, mode: String = prefs.permissionMode) = when (mode) {
         "auto" -> true
-        "edits" -> permission in setOf("edit", "write", "patch", "multiedit", "read", "list", "glob", "grep", "todowrite", "todoread") || permission in APP_TOOLS
+        "edits" -> permission in editsAllowed || permission in APP_TOOLS
         // the plan over the input changes nothing on the phone: never worth a question
         else -> permission == "todowrite" || permission == "todoread" || permission in APP_TOOLS
     }
@@ -795,7 +800,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         Graph.scope.launch {
             delay(400)
             val msg = chats[id]?.messages?.lastOrNull { !it.info.isUser }
-            val text = msg?.parts?.filter { it.type == "text" }?.joinToString(" ") { it.text }?.replace(Regex("[`*#>_]"), "")?.trim()
+            val text = msg?.parts?.filter { it.type == "text" }?.joinToString(" ") { it.text }?.replace(NOTIFY_MARKUP, "")?.trim()
                 ?.takeIf { it.isNotBlank() } ?: msg?.info?.errorMessage ?: I18n.t("The task is done")
             val title = session(id)?.displayTitle?.ifBlank { null } ?: "OpenCode"
             runCatching {
@@ -934,6 +939,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * nothing was done for is sent again. A model you pay for is never swapped, that is your choice to make.
      */
     private fun hop(id: String) {
+        if (!prefs.autoSwitchModel) return
         val cur = prefs.providerId + "/" + prefs.modelId
         if (switching || prefs.providerId != "opencode" || Team.cost(cur) != "free") return
         if (all.value[id]?.parentID?.isNotBlank() == true || MegaSearch.isMega(id)) return
@@ -973,7 +979,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * and resend the last message. With none, the retry card stays and offers the free options.
      */
     private fun fallToFree(id: String, capped: String, name: String) {
-        if (switching) return
+        if (!prefs.autoSwitchModel || switching) return
         switching = true
         Graph.scope.launch {
             try {
@@ -1055,10 +1061,13 @@ internal const val PLAN_INSTRUCTION = "For a task with three or more steps, keep
     "and mark each completed with todowrite as soon as it is done, before moving to the next. Don't talk about the list or " + // i18n-ignore
     "where it is shown. Skip the plan for questions, chat and one-step work." // i18n-ignore
 
+private val NOTIFY_MARKUP = Regex("[`*#>_]")
+private val NOW_FORMAT = java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, HH:mm", java.util.Locale.ENGLISH)
+
 /** "Now: Sunday, 15 November 2026, 15:42 (Europe/Warsaw)", for the agent. */
 internal fun nowLine(): String {
     val z = java.time.ZonedDateTime.now()
-    return "Now: " + z.format(java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, HH:mm", java.util.Locale.ENGLISH)) + " (" + z.zone.id + ")" // i18n-ignore
+    return "Now: " + z.format(NOW_FORMAT) + " (" + z.zone.id + ")" // i18n-ignore
 }
 
 /**

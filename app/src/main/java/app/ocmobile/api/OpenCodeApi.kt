@@ -155,6 +155,7 @@ class OpenCodeApi(
 
     /** A server that is busy (or a slow phone) answers in seconds, not in two: the watchdogs wait that long before calling it hung. */
     private val patientHealthHttp by lazy { http.newBuilder().callTimeout(10, TimeUnit.SECONDS).build() }
+    private val reachHttp by lazy { healthHttp.newBuilder().connectTimeout(4, TimeUnit.SECONDS).readTimeout(4, TimeUnit.SECONDS).build() }
 
     suspend fun healthVersionOrThrow(patient: Boolean = false): String? = (if (patient) patientHealthHttp else healthHttp).newCall(request("/global/health").build()).read { r ->
         val text = withContext(Dispatchers.IO) { r.body.string() }
@@ -165,7 +166,7 @@ class OpenCodeApi(
     /** Checks another server before switching to it: does it answer and does the password fit. null means fine, otherwise the reason. */
     suspend fun reachable(url: String, password: String): String? = try {
         val req = Request.Builder().url("$url/global/health").header("Authorization", Credentials.basic("opencode", password)).build()
-        healthHttp.newBuilder().connectTimeout(4, TimeUnit.SECONDS).readTimeout(4, TimeUnit.SECONDS).build().newCall(req).read { r ->
+        reachHttp.newCall(req).read { r ->
             when {
                 r.code == 401 -> "Wrong password"
                 !r.isSuccessful -> "Server answered ${r.code}"

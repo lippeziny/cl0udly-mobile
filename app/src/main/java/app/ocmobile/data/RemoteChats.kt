@@ -41,6 +41,9 @@ data class RemoteTranscript(val sessionId: String, val title: String, val direct
 private fun JSONObject.str(key: String): String = if (isNull(key)) "" else optString(key, "")
 
 /** Chats that live on paired phones: list, transcript, prompt, handoff and memory shared over the pairing token. */
+
+
+data class RemoteScheduled(val peer: Peer, val task: ScheduledTask)
 object RemoteChats {
     private val _sessions = MutableStateFlow<List<RemoteSession>>(emptyList())
     val sessions: StateFlow<List<RemoteSession>> = _sessions.asStateFlow()
@@ -220,4 +223,52 @@ object RemoteChats {
         }
         return writeLocalMemory(map)
     }
+
+    suspend fun schedules(peer: Peer): List<ScheduledTask> {
+        val resp = PeerHttp.get(peer, "/clx/sync/schedules", 12_000)
+        val arr = resp.optJSONArray("schedules") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(parseSchedule(o))
+            }
+        }
+    }
+
+    suspend fun upsertSchedule(peer: Peer, task: ScheduledTask): ScheduledTask {
+        val resp = PeerHttp.post(peer, "/clx/sync/schedules", JSONObject()
+            .put("id", task.id)
+            .put("title", task.title)
+            .put("prompt", task.prompt)
+            .put("directory", task.directory)
+            .put("hour", task.hour)
+            .put("minute", task.minute)
+            .put("repeat", task.repeat)
+            .put("enabled", task.enabled)
+            .put("lastRun", task.lastRun)
+            .put("day", task.day), 20_000)
+        return parseSchedule(resp.optJSONObject("task") ?: taskToJsonObj(task))
+    }
+
+    suspend fun removeSchedule(peer: Peer, id: String) {
+        PeerHttp.post(peer, "/clx/sync/schedules/remove", JSONObject().put("id", id), 15_000)
+    }
+
+    private fun parseSchedule(o: JSONObject): ScheduledTask = ScheduledTask(
+        id = o.optString("id"),
+        title = o.optString("title"),
+        prompt = o.optString("prompt"),
+        directory = o.optString("directory", CHAT_DIR),
+        hour = o.optInt("hour", 9),
+        minute = o.optInt("minute", 0),
+        repeat = o.optString("repeat", "once"),
+        enabled = o.optBoolean("enabled", true),
+        lastRun = o.optLong("lastRun", 0L),
+        day = o.optInt("day", 0),
+    )
+
+    private fun taskToJsonObj(t: ScheduledTask): JSONObject = JSONObject()
+        .put("id", t.id).put("title", t.title).put("prompt", t.prompt)
+        .put("directory", t.directory).put("hour", t.hour).put("minute", t.minute)
+        .put("repeat", t.repeat).put("enabled", t.enabled).put("lastRun", t.lastRun).put("day", t.day)
 }

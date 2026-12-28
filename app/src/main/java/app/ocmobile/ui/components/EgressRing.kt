@@ -1,5 +1,6 @@
 package app.ocmobile.ui.components
 
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -51,15 +52,18 @@ fun EgressRing(nav: Nav, bare: Boolean = false) {
     if (preset == "off") return
     val c = Oc.c
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(limit.limited, limit.ip, limit.startedAt) {
-        while (true) {
-            now = System.currentTimeMillis()
-            delay(500)
-        }
-    }
     val limited = limit.limited
     val busy = eg.phase == "rotating" || eg.phase == "starting" || eg.phase == "verifying"
     val errored = eg.phase == "error"
+    // no clock needed while the ring shows a fixed state (limited/busy/error)
+    val ticking = !limited && !busy && !errored
+    LaunchedEffect(ticking, limit.ip, limit.startedAt) {
+        if (!ticking) return@LaunchedEffect
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
     val prog = when {
         limited -> 1f
         busy || errored -> 0f
@@ -72,12 +76,16 @@ fun EgressRing(nav: Nav, bare: Boolean = false) {
         prog >= 0.7f -> c.warn
         else -> c.accent
     }
-    val pulse = if (rememberMotionEnabled()) rememberInfiniteTransition(label = "egress_pulse")
+    // the pulse runs and is read only while it is shown: otherwise its 60fps value recomposed the ring forever
+    val pulseNeeded = limited
+    val pulse = if (pulseNeeded && rememberMotionEnabled()) rememberInfiniteTransition(label = "egress_pulse")
         .animateFloat(1f, 0.25f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "egress_pulse_alpha") else null
-    val p = pulse?.value ?: 1f
+    val p = if (pulseNeeded) pulse?.value ?: 1f else 1f
+    // spinner arc: only allocated and read while an IP swap is running
+    val spin = if (busy && rememberMotionEnabled()) rememberInfiniteTransition(label = "egress_spin")
+        .animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "egress_spin_angle") else null
     val alpha = when {
         limited -> p                       // blink while the limit swaps the IP
-        busy -> 0.45f + 0.55f * p          // subtle pulse while a manual swap starts
         errored -> 0.35f
         else -> 1f
     }
@@ -101,15 +109,27 @@ fun EgressRing(nav: Nav, bare: Boolean = false) {
             val w = stroke.toPx()
             val d = size.minDimension
             val center = Offset(size.width / 2f, size.height / 2f)
+            val arcTopLeft = Offset((size.width - d) / 2f + w / 2f, (size.height - d) / 2f + w / 2f)
+            val arcSize = Size(d - w, d - w)
             drawCircle(c.text.copy(alpha = 0.12f), radius = (d - w) / 2f, center = center, style = Stroke(w))
-            if (prog > 0.004f) {
+            if (busy) {
+                drawArc(
+                    c.accent,
+                    (spin?.value ?: 0f) - 90f,
+                    110f,
+                    false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = Stroke(w, cap = StrokeCap.Round),
+                )
+            } else if (prog > 0.004f) {
                 drawArc(
                     col.copy(alpha = alpha),
                     -90f,
                     360f * prog.coerceIn(0f, 1f),
                     false,
-                    topLeft = Offset((size.width - d) / 2f + w / 2f, (size.height - d) / 2f + w / 2f),
-                    size = Size(d - w, d - w),
+                    topLeft = arcTopLeft,
+                    size = arcSize,
                     style = Stroke(w, cap = StrokeCap.Round),
                 )
             } else {

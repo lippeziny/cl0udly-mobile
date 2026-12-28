@@ -92,6 +92,8 @@ fun HomeScreen(nav: Nav, onMenu: () -> Unit, code: Boolean = false) {
     val scope = rememberCoroutineScope()
     // what you were typing waits here while you look at another screen (it was gone after a trip to Settings)
     val state = if (code) HomeInput.code else HomeInput.chat
+    // only empty vs non-empty matters up here, so typing in the composer does not recompose the whole home screen
+    val typing by remember(state) { androidx.compose.runtime.derivedStateOf { state.text.isNotEmpty() } }
     var sending by remember { mutableStateOf(false) }
     var voiceHome by remember { mutableStateOf(false) }
     var picker by remember { mutableStateOf(false) }
@@ -160,7 +162,7 @@ fun HomeScreen(nav: Nav, onMenu: () -> Unit, code: Boolean = false) {
                         if (g) {
                             if (Oc.look.id == "cloud") {
                                 // anonymous chat: a ghost cloud, nothing is saved
-                                app.ocmobile.ui.components.GhostCloud(112.dp, eyesLook = state.text.isNotEmpty())
+                                app.ocmobile.ui.components.GhostCloud(112.dp, eyesLook = typing)
                                 Spacer(Modifier.height(26.dp))
                                 Txt("Anonymous chat", size = 24.sp, weight = androidx.compose.ui.text.font.FontWeight.SemiBold)
                                 Spacer(Modifier.height(10.dp))
@@ -172,8 +174,8 @@ fun HomeScreen(nav: Nav, onMenu: () -> Unit, code: Boolean = false) {
                             }
                         } else {
                             if (Oc.look.id.kimiLike) {
-                                app.ocmobile.ui.components.KimiHero(code, typing = state.text.isNotEmpty()) { nav.push(app.ocmobile.ui.Route.Providers) }
-                                androidx.compose.animation.AnimatedVisibility(state.text.isEmpty(), enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(Mo.SMALL, easing = Mo.Out)), exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(Mo.TAP, easing = Mo.Out))) {
+                                app.ocmobile.ui.components.KimiHero(code, typing = typing) { nav.push(app.ocmobile.ui.Route.Providers) }
+                                androidx.compose.animation.AnimatedVisibility(!typing, enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(Mo.SMALL, easing = Mo.Out)), exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(Mo.TAP, easing = Mo.Out))) {
                                     Column { Spacer(Modifier.height(22.dp)); app.ocmobile.ui.components.AskIdeas(code) { state.text = it } }
                                 }
                             } else if (Oc.look.id in lookHomes) {

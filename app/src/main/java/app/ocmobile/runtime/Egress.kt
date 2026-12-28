@@ -69,11 +69,15 @@ object Egress {
         val chat: String = "",
         /** When the last rotation/check finished: the UI keeps the result up for a few seconds. */
         val endedAt: Long = 0,
+        /** Number of pre-validated clean exit IPs (ip keys) kept ready for a fast swap. */
+        val readyPool: Int = 0,
     )
 
     /** How many fresh exit IPs to try before giving up (same idea as ROTATE_TRIES_MAX in opencode-infinite). */
     const val MAX_TRIES = 4
     const val FRONT_PORT = 41000
+    /** Keep up to 5 already-validated clean exit IPs ready so a limit hit can skip the slow model probe. */
+    const val READY_POOL_MAX = 5
 
     /** Private ports for this app's copy of the engine; Mobile TK owns 40000/40011/40012. */
     private const val ENGINE_PORT = 40200
@@ -117,6 +121,24 @@ object Egress {
     private val holderLock = Any()
     private var holder: Process? = null
     private var cacheLoaded = false
+
+    /** /64 keys of exits that answered the free-model probe cleanly; a known key skips the 40 s probe. */
+    private val readyPool = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+    private fun publishPool() = _state.update { it.copy(readyPool = readyPool.size) }
+    private fun rememberClean(ip: String) {
+        val key = ipKey(ip).ifBlank { ip.trim() }
+        if (key.isBlank()) return
+        synchronized(readyPool) {
+            readyPool.remove(key)
+            readyPool.add(key)
+            while (readyPool.size > READY_POOL_MAX) readyPool.remove(readyPool.first())
+        }
+        publishPool()
+    }
+    private fun isKnownClean(ip: String): Boolean {
+        val key = ipKey(ip).ifBlank { ip.trim() }
+        return key.isNotBlank() && synchronized(readyPool) { key in readyPool }
+    }
 
     /** Restores the last verified exit from prefs, so reopening the app does not rotate just to come up. */
     private fun loadCache() {
@@ -253,7 +275,8 @@ object Egress {
         if (before.preset != preset) {
             stopBackendsLocked()
             clearCache()
-            _state.update { it.copy(preset = preset, ip = "", warp = "", loc = "", backend = "", clean = null) }
+            synchronized(readyPool) { readyPool.clear() }
+            _state.update { it.copy(preset = preset, ip = "", warp = "", loc = "", backend = "", clean = null, readyPool = 0) }
         }
         if (!prepareGuest()) {
             val msg = if (!Graph.paths.rootfsReady) "Install the Ubuntu environment first" else "Could not install the egress engine"
@@ -343,9 +366,17 @@ object Egress {
             lastIp = newIp
             addLog("route $preset via ${hp.first}:${hp.second}: ${t.ip} ${t.loc}${if (t.warp.isNotBlank()) " warp=${t.warp}" else ""}")
             ok = true
+            // Known-clean exit from the ready pool: skip the slow model probe and swap at once.
+            if (isKnownClean(newIp)) {
+                addLog("route $preset via ${hp.first}:${hp.second}: ${t.ip} ${t.loc} — known clean, fast swap")
+                clean = true
+                rememberClean(newIp)
+                break
+            }
             _state.update { it.copy(phase = "verifying", busy = true) }
             val res = probeLocked()
             clean = res
+            if (res == true) rememberClean(newIp)
             if (res == false) {
                 addLog("IP ${_state.value.ip} is rate limited — trying another")
                 burnExit(t.ip)
@@ -440,6 +471,8 @@ object Egress {
     private fun burnExit(ip: String) {
         if (ip.isBlank()) return
         val key = ipKey(ip).ifBlank { ip }
+        synchronized(readyPool) { readyPool.remove(key) }
+        publishPool()
         val safe = key.filter { it.isLetterOrDigit() || it == ':' || it == '.' }
         if (safe.isEmpty()) return
         val (rc, _) = guestRun("bash $WRAPPER burn $safe", 20_000)
@@ -464,7 +497,8 @@ object Egress {
         stopBackendsLocked()
         stopFront()
         clearCache()
-        _state.update { it.copy(preset = "off", phase = "idle", ip = "", warp = "", loc = "", backend = "", message = "", busy = false) }
+        synchronized(readyPool) { readyPool.clear() }
+        _state.update { it.copy(preset = "off", phase = "idle", ip = "", warp = "", loc = "", backend = "", message = "", busy = false, readyPool = 0) }
     }
 
     // ---------- local TCP front ----------
@@ -684,8 +718,9 @@ object Egress {
         }
         val sb = StringBuilder()
         sb.append(method).append(' ').append(path).append(' ').append(version).append("\r\n")
-        for (i in 1 until headText.split("\r\n").size) {
-            val line = headText.split("\r\n")[i]
+        val lines = headText.split("\r\n")
+        for (i in 1 until lines.size) {
+            val line = lines[i]
             if (line.isEmpty()) continue
             if (line.startsWith("Proxy-Connection:", ignoreCase = true)) continue
             sb.append(line).append("\r\n")

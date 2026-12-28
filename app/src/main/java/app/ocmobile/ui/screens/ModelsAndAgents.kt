@@ -68,6 +68,7 @@ fun ModelsScreen(nav: Nav) {
             SettingsGroup {
                 val prefs = Graph.prefs
                 SettingsRow("Model per chat", subtitle = "Each chat keeps the model you picked in it", icon = Ic.Chat, trailing = { app.ocmobile.ui.components.OcSwitch(prefs.modelPerChat) { prefs.modelPerChat = it } })
+                SettingsRow("Switch model automatically", subtitle = "When the model's limit runs out, go on with another free model by itself", icon = Ic.Refresh, trailing = { app.ocmobile.ui.components.OcSwitch(prefs.autoSwitchModel) { prefs.autoSwitchModel = it } })
                 SettingsRow("Continue after a cut-off", subtitle = "When the provider drops a reply midway, the agent carries on by itself", icon = Ic.Refresh, trailing = { app.ocmobile.ui.components.OcSwitch(prefs.autoContinue) { prefs.autoContinue = it } })
             }
             SectionLabel("Available")

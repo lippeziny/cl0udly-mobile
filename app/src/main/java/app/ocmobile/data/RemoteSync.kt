@@ -46,6 +46,17 @@ object RemoteSync {
                 else -> null
             }
         }
+        if (path == "/clx/sync/schedules") {
+            return when (method) {
+                "GET" -> listSchedules()
+                "POST" -> upsertSchedule(body)
+                else -> null
+            }
+        }
+        if (path == "/clx/sync/schedules/remove") {
+            if (method != "POST") return null
+            return removeSchedule(body)
+        }
         if (path.startsWith("/clx/sync/session/")) {
             val rest = path.removePrefix("/clx/sync/session/")
             val slash = rest.indexOf('/')
@@ -249,7 +260,56 @@ object RemoteSync {
         }
     }
 
-    private fun memoryFiles(): JSONObject {
+    
+    private fun taskJson(t: ScheduledTask): JSONObject = JSONObject()
+        .put("id", t.id)
+        .put("title", t.title)
+        .put("prompt", t.prompt)
+        .put("directory", t.directory)
+        .put("hour", t.hour)
+        .put("minute", t.minute)
+        .put("repeat", t.repeat)
+        .put("enabled", t.enabled)
+        .put("lastRun", t.lastRun)
+        .put("day", t.day)
+
+    private fun parseTask(o: JSONObject, existing: ScheduledTask?): ScheduledTask {
+        val prompt = (o.optString("prompt", existing?.prompt ?: "")).trim()
+        if (prompt.isBlank()) throw IllegalArgumentException("prompt is required")
+        val hour = o.optInt("hour", existing?.hour ?: 9).coerceIn(0, 23)
+        val minute = o.optInt("minute", existing?.minute ?: 0).coerceIn(0, 59)
+        val repeat = o.optString("repeat", existing?.repeat ?: "once").let { if (it in listOf("once","daily","weekly")) it else "once" }
+        val day = o.optInt("day", existing?.day ?: 0).let { if (it in 0..7) it else 0 }
+        val title = o.optString("title", existing?.title ?: "").trim().ifBlank { prompt.take(30) }
+        val dir = o.optString("directory", existing?.directory ?: CHAT_DIR).let { if (it.startsWith("/")) it else CHAT_DIR }
+        val enabled = if (o.has("enabled")) o.optBoolean("enabled", true) else (existing?.enabled ?: true)
+        val id = o.optString("id", existing?.id ?: "").trim().ifBlank { java.util.UUID.randomUUID().toString().take(8) }
+        return ScheduledTask(id, title, prompt, dir, hour, minute, repeat, enabled, o.optLong("lastRun", existing?.lastRun ?: 0L), day)
+    }
+
+    private fun listSchedules(): Pair<Int, JSONObject> {
+        val arr = JSONArray()
+        Scheduler.tasks.value.sortedBy { it.hour * 60 + it.minute }.forEach { arr.put(taskJson(it)) }
+        return 200 to JSONObject().put("device", deviceJson()).put("schedules", arr)
+    }
+
+    private fun upsertSchedule(body: ByteArray): Pair<Int, JSONObject> {
+        val o = parseBody(body) ?: return badRequest("invalid json")
+        val id = o.optString("id", "").trim()
+        val existing = if (id.isNotBlank()) Scheduler.tasks.value.firstOrNull { it.id == id } else null
+        val t = try { parseTask(o, existing) } catch (e: Exception) { return badRequest(e.message ?: "invalid task") }
+        Scheduler.upsert(Graph.app, t)
+        return 200 to JSONObject().put("ok", true).put("task", taskJson(t))
+    }
+
+    private fun removeSchedule(body: ByteArray): Pair<Int, JSONObject> {
+        val o = parseBody(body) ?: return badRequest("invalid json")
+        val id = o.optString("id", "").trim()
+        if (id.isBlank()) return badRequest("id is required")
+        Scheduler.remove(Graph.app, id)
+        return 200 to JSONObject().put("ok", true)
+    }
+private fun memoryFiles(): JSONObject {
         val out = JSONObject()
         val root = Graph.paths.host("/root/memory")
         if (!root.isDirectory) return out
