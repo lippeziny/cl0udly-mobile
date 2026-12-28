@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.0.16](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.15...v0.0.16) (2026-12-28)
+
+
+### Features
+
+* **remote:** optional Tailscale node for Share this phone via auth key or API token ([f69f8ab](https://github.com/lippeziny/cl0udly-mobile/commit/f69f8ab0bf4e75406aaa50f97a5715c2f306f1b0))
+* **remote:** shared chats, handoff, memory sync, distributed agents, auto log doctor; finish Tailscale ([629e094](https://github.com/lippeziny/cl0udly-mobile/commit/629e0940a2cc2f795c8d54b6ff31fa61aac8be76))
+
+
+### Bug Fixes
+
+* **remote:** named args for codename sheets ([008c50a](https://github.com/lippeziny/cl0udly-mobile/commit/008c50a9828440157d9c0843c5f79cbf9af1682e))
+
 ## [0.0.15](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.14...v0.0.15) (2026-12-28)
 
 
