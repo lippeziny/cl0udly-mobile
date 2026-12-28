@@ -70,6 +70,21 @@ fun EgressScreen(nav: Nav) {
                     icon = Ic.Zap,
                     trailing = { OcSwitch(p.egressAuto) { p.egressAuto = it } },
                 )
+                SettingsRow(
+                    "Helpers on a separate IP",
+                    subtitle = when {
+                        p.egressPreset != "warp" -> "Needs Cloudflare WARP (it has a second exit slot)"
+                        st.helperReady -> "Helpers exit at ${st.helperIp}${if (st.helperLoc.isNotBlank()) " · ${st.helperLoc}" else ""}; the chat keeps ${st.ip.ifBlank { "its IP" }}"
+                        p.egressSplitHelpers -> "Turning on… (starting the second exit)"
+                        else -> "Off: chat, agents and helpers share one exit IP"
+                    },
+                    icon = Ic.Shield,
+                    trailing = {
+                        OcSwitch(p.egressSplitHelpers) { on ->
+                            scope.launch { runCatching { Egress.setSplitHelpers(on) } }
+                        }
+                    },
+                )
             }
             Txt(
                 "The server restarts when the route changes. WARP needs no account or root; its peer is registered once. A free proxy is tested for a live exit; Tor is installed in Ubuntu the first time.",

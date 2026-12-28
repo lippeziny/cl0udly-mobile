@@ -374,7 +374,8 @@ ipb_promote_winner() {
   fi
   ipb_write_validated "$tr" || true
   if [ -n "$old" ] && [ "$old" != "$t" ]; then
-    ( sleep 15; [ "$(ipb_cur_slot)" = "$old" ] || ipb_slot_stop "$old" ) >/dev/null 2>&1 &
+    # o slot antigo nao pode ser parado se a lane de helpers ja' o reocupou (helper.port)
+    ( sleep 15; if [ "$(ipb_cur_slot)" != "$old" ] && [ "$(cat "$WG/helper.port" 2>/dev/null)" != "$(ipb_slot_port "$old")" ]; then ipb_slot_stop "$old"; fi ) >/dev/null 2>&1 &
   fi
   return 0
 }
@@ -522,4 +523,82 @@ ipb_warp_up() {
     return 0
   fi
   return 1
+}
+
+# ---------------------------------------------------------------- lane de helpers
+# Sobe o slot que a rota principal nao esta usando com um endpoint novo (de preferencia um /64
+# diferente do IP principal) e o mantem vivo. E' a segunda saida dos helpers/subagentes.
+# Uso: ipb_helper_start [ip-principal]; imprime PROXY_URL=http://127.0.0.1:<porta-do-slot>
+ipb_helper_start() {
+  local mainip="${1:-}" mainkey="" s t prof ep tr i conf lock
+  ipb_warp_paths
+  ipb_sync_port >/dev/null 2>&1 || true
+  lock="$WG/helper.lock"
+  ipb_lock_acquire "$lock" 60 || return 1
+  prof="$WG/wgcf-profile.conf"
+  if [ ! -s "$prof" ]; then ipb_lock_release "$lock"; return 1; fi
+  s=$(ipb_cur_slot)
+  t=$(ipb_other_slot "$s")
+  if [ -z "$mainip" ]; then
+    mainip=$(ipb_current_ip "http://127.0.0.1:${PROXY_PORT:-40200}" 2>/dev/null) || mainip=""
+  fi
+  [ -n "$mainip" ] && mainkey=$(ipb_ip_key "$mainip" 2>/dev/null || true)
+  ipb_cleanup_stale_race
+  if ! ipb_race_with_profile "$prof" "$mainkey" 1; then
+    ipb_log "helper: nenhum endpoint rendeu saida"
+    ipb_lock_release "$lock"
+    return 1
+  fi
+  ep=$(ipb_kv_get "$IPB_STATE/race.result" ep "")
+  if [ -z "$ep" ] || [ ! -s "$IPB_STATE/race.winner.prof" ]; then
+    ipb_lock_release "$lock"
+    return 1
+  fi
+  ipb_slot_stop "$t"
+  conf=$(ipb_slot_conf "$t")
+  if ! ipb_make_conf "$IPB_STATE/race.winner.prof" "$ep" "$(ipb_slot_port "$t")" "$conf"; then
+    ipb_lock_release "$lock"
+    return 1
+  fi
+  ipb_slot_launch "$t" || { ipb_lock_release "$lock"; return 1; }
+  tr=""
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.5
+    if ! ipb_slot_running "$t"; then
+      grep -qa 'function not implemented' "$(ipb_slot_log "$t")" 2>/dev/null && break
+      continue
+    fi
+    tr=$(ipb_slot_trace "$t") || tr=""
+    printf '%s\n' "$tr" | grep -qE '^warp=(on|plus)' && break
+  done
+  if ! printf '%s\n' "$tr" | grep -qE '^warp=(on|plus)'; then
+    ipb_slot_stop "$t"
+    ipb_log "helper: slot $t nao respondeu warp=on"
+    ipb_lock_release "$lock"
+    return 1
+  fi
+  printf '%s\n' "$(ipb_slot_port "$t")" > "$WG/helper.port"
+  ipb_log "helper: lane no slot $t ($(ipb_slot_port "$t")) ep=$ep"
+  PROXY_URL="http://127.0.0.1:$(ipb_slot_port "$t")"
+  printf 'PROXY_URL=%s\n' "$PROXY_URL"
+  ipb_lock_release "$lock"
+  return 0
+}
+
+# Para a lane de helpers sem tocar na rota principal.
+ipb_helper_stop() {
+  local p port cur s
+  ipb_warp_paths 2>/dev/null || true
+  port=""
+  [ -f "$WG/helper.port" ] && port=$(tr -d '[:space:]' < "$WG/helper.port" 2>/dev/null)
+  rm -f "$WG/helper.port"
+  cur=$(ipb_cur_slot)
+  s=$(ipb_other_slot "$cur")
+  if [ -n "$port" ] && [ "$port" != "$(ipb_slot_port "$cur")" ]; then
+    if [ "$port" = "$(ipb_slot_port "$s")" ]; then ipb_slot_stop "$s"; fi
+    # porta desconhecida: nao mata a rota principal, so' limpa o marcador
+  else
+    ipb_slot_stop "$s"
+  fi
+  return 0
 }

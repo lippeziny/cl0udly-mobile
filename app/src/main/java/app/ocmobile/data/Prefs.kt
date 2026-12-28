@@ -381,6 +381,12 @@ class Prefs(ctx: Context) {
     /** Swap the exit IP by itself when a free model hits its limit. */
     var egressAuto by bool("egress_auto", true)
 
+    /**
+     * Helpers/subagents leave through a second exit IP (the idle WARP slot) instead of sharing the chat's.
+     * false = one shared IP for chat and helpers; true = separate lanes.
+     */
+    var egressSplitHelpers by bool("egress_split_helpers", false)
+
     /** Last verified exit route, so the IP survives closing and reopening the app. */
     var egressCache by str("egress_cache", "")
 

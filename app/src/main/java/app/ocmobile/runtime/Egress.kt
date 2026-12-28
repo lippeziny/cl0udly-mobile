@@ -69,11 +69,18 @@ object Egress {
         val chat: String = "",
         /** When the last rotation/check finished: the UI keeps the result up for a few seconds. */
         val endedAt: Long = 0,
+        /** Second lane: helpers/subagents leave through the idle WARP slot with its own exit IP. */
+        val helperReady: Boolean = false,
+        val helperIp: String = "",
+        val helperLoc: String = "",
+        val helperBackend: String = "",
     )
 
     /** How many fresh exit IPs to try before giving up (same idea as ROTATE_TRIES_MAX in opencode-infinite). */
     const val MAX_TRIES = 4
     const val FRONT_PORT = 41000
+    /** Front for the helpers lane (agents/subagents): same idea, exit IP from the idle WARP slot. */
+    const val HELPER_FRONT_PORT = 41001
 
     /** Private ports for this app's copy of the engine; Mobile TK owns 40000/40011/40012. */
     private const val ENGINE_PORT = 40200
@@ -111,8 +118,11 @@ object Egress {
     private val mutex = Mutex()
     private val frontLock = Any()
     private var serverSocket: ServerSocket? = null
+    private var helperSocket: ServerSocket? = null
     private var pool: ExecutorService? = null
     @Volatile private var candidates: List<Pair<String, Int>> = emptyList()
+    /** Upstream proxy for the helpers lane only (the idle WARP slot). */
+    @Volatile private var helperCandidates: List<Pair<String, Int>> = emptyList()
     private val logLock = Any()
     private val holderLock = Any()
     private var holder: Process? = null
@@ -181,12 +191,34 @@ object Egress {
 
     fun envForServer(): Map<String, String> {
         if (Graph.prefs.egressPreset == "off") return emptyMap()
-        val p = "http://127.0.0.1:$FRONT_PORT"
+        return proxyEnv(FRONT_PORT)
+    }
+
+    /**
+     * Proxy env for helper/subagent processes: the helpers lane (its own exit IP) when the split is on
+     * and the lane came up, otherwise the main route — never a dead proxy address.
+     */
+    fun envForAgents(): Map<String, String> {
+        if (Graph.prefs.egressPreset == "off") return emptyMap()
+        val split = Graph.prefs.egressSplitHelpers && _state.value.helperReady
+        return proxyEnv(if (split) HELPER_FRONT_PORT else FRONT_PORT)
+    }
+
+    private fun proxyEnv(port: Int): Map<String, String> {
+        val p = "http://127.0.0.1:$port"
         return mapOf(
             "HTTP_PROXY" to p, "HTTPS_PROXY" to p, "ALL_PROXY" to p,
             "http_proxy" to p, "https_proxy" to p, "all_proxy" to p,
             "NO_PROXY" to "localhost,127.0.0.1,::1", "no_proxy" to "localhost,127.0.0.1,::1",
         )
+    }
+
+    /** Turns the helpers lane on or off (Settings → New IP: same IP or a separate one for helpers). */
+    suspend fun setSplitHelpers(on: Boolean) {
+        Graph.prefs.egressSplitHelpers = on
+        if (Graph.prefs.egressPreset == "off") return
+        runCatching { ensureReady() }
+        mutex.withLock { withContext(Dispatchers.IO) { if (on) helperUpLocked() else helperStopLocked() } }
     }
 
     /** Brings the selected route up if it is not up yet; true when the front has a working exit. */
@@ -246,7 +278,12 @@ object Egress {
                 if (t != null && t.ip == before.ip &&
                     (preset != "warp" || t.warp == "on" || t.warp == "plus") &&
                     gatewayOk(hp.first, hp.second, 10_000)
-                ) return true
+                ) {
+                    // same route as before: the helpers lane may still need raising (app reopened, toggle on)
+                    if (Graph.prefs.egressSplitHelpers) { if (!_state.value.helperReady) helperUpLocked() }
+                    else helperStopLocked()
+                    return true
+                }
                 addLog("saved route stopped answering — bringing it up again")
             }
         }
@@ -367,6 +404,7 @@ object Egress {
             if (clean != true) addLog("route ready: ${_state.value.ip} ${_state.value.loc}".trim())
             else addLog("clean IP ${_state.value.ip} ${_state.value.loc} ${_state.value.backend}".trim())
             saveCache()
+            if (Graph.prefs.egressSplitHelpers) helperUpLocked() else helperStopLocked()
             return true
         }
         _state.update {
@@ -375,8 +413,50 @@ object Egress {
                 message = failMsg.ifBlank { "No working exit IP" },
             )
         }
+        helperStopLocked()
         scope.launch { runCatching { addLog("no working exit after ${((System.currentTimeMillis() - startedAt) / 1000)}s") } }
         return false
+    }
+
+    // ---------- helpers lane: a second exit IP for agents/subagents ----------
+
+    /**
+     * Brings the helpers lane up on the WARP slot the main route is not using: a fresh endpoint race
+     * (preferring a /64 other than the chat's IP) with the idle slot left running as the upstream of the
+     * 127.0.0.1:41001 front. Only WARP has a second slot; other presets keep helpers on the chat IP.
+     */
+    private fun helperUpLocked() {
+        if (Graph.prefs.egressPreset != "warp" || !Graph.prefs.egressSplitHelpers) { helperStopLocked(); return }
+        helperCandidates = emptyList()
+        _state.update { it.copy(helperReady = false, helperIp = "", helperLoc = "", helperBackend = "") }
+        val mainIp = _state.value.ip
+        val (rc, out) = guestRun("bash $WRAPPER helper-up warp $mainIp", 150_000)
+        val url = out.lines().lastOrNull { it.startsWith("PROXY_URL=") }?.substringAfter("=")?.trim().orEmpty()
+        val hp = parseProxyUrl(url)
+        if (rc != 0 || hp == null) {
+            addLog("helpers lane: could not come up")
+            return
+        }
+        val t = traceVia(hp.first, hp.second, 8000)
+        if (t == null || (t.warp != "on" && t.warp != "plus")) {
+            addLog("helpers lane: no WARP exit via ${hp.first}:${hp.second}")
+            runCatching { guestRun("bash $WRAPPER helper-stop", 20_000) }
+            return
+        }
+        helperCandidates = listOf(hp)
+        _state.update { it.copy(helperReady = true, helperIp = t.ip, helperLoc = t.loc, helperBackend = "warp (${hp.second})") }
+        val same = if (mainIp.isNotBlank() && t.ip == mainIp) " (same /64 as chat)" else ""
+        addLog("helpers lane: ${t.ip} ${t.loc} via ${hp.second}$same".trim())
+    }
+
+    /** Stops the helpers lane (its slot and its route) without touching the main route. */
+    private fun helperStopLocked() {
+        val had = _state.value.helperReady || _state.value.helperIp.isNotBlank() || _state.value.helperBackend.isNotBlank() || helperCandidates.isNotEmpty()
+        helperCandidates = emptyList()
+        if (had) {
+            _state.update { it.copy(helperReady = false, helperIp = "", helperLoc = "", helperBackend = "") }
+            if (holderAlive()) runCatching { guestRun("bash $WRAPPER helper-stop", 20_000) }
+        }
     }
 
     /**
@@ -461,10 +541,16 @@ object Egress {
     }
 
     private fun stopAllLocked() {
+        helperStopLocked()
         stopBackendsLocked()
         stopFront()
         clearCache()
-        _state.update { it.copy(preset = "off", phase = "idle", ip = "", warp = "", loc = "", backend = "", message = "", busy = false) }
+        _state.update {
+            it.copy(
+                preset = "off", phase = "idle", ip = "", warp = "", loc = "", backend = "", message = "", busy = false,
+                helperReady = false, helperIp = "", helperLoc = "", helperBackend = "",
+            )
+        }
     }
 
     // ---------- local TCP front ----------
@@ -477,11 +563,14 @@ object Egress {
                 val s = ServerSocket()
                 s.reuseAddress = true
                 s.bind(InetSocketAddress("127.0.0.1", FRONT_PORT), 64)
+                val h = bindHelperFront()
                 val exec = Executors.newCachedThreadPool { r -> Thread(r, "egress-front").apply { isDaemon = true } }
                 serverSocket = s
+                helperSocket = h
                 pool = exec
-                Thread({ acceptLoop(s, exec) }, "egress-accept").apply { isDaemon = true; start() }
-                addLog("front listening on 127.0.0.1:$FRONT_PORT")
+                Thread({ acceptLoop(s, exec, 0) }, "egress-accept").apply { isDaemon = true; start() }
+                if (h != null) Thread({ acceptLoop(h, exec, 1) }, "egress-accept-helpers").apply { isDaemon = true; start() }
+                addLog("front listening on 127.0.0.1:$FRONT_PORT" + if (h != null) " and 127.0.0.1:$HELPER_FRONT_PORT (helpers)" else "")
                 true
             } catch (e: Exception) {
                 addLog("front bind failed: ${e.message}")
@@ -490,25 +579,40 @@ object Egress {
         }
     }
 
+    /** The helpers lane has its own front; if the port is taken the main front still works. */
+    private fun bindHelperFront(): ServerSocket? = try {
+        ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress("127.0.0.1", HELPER_FRONT_PORT), 64)
+        }
+    } catch (e: Exception) {
+        addLog("helpers front bind failed on $HELPER_FRONT_PORT: ${e.message}")
+        null
+    }
+
     private fun stopFront() {
         synchronized(frontLock) {
             runCatching { serverSocket?.close() }
             serverSocket = null
+            runCatching { helperSocket?.close() }
+            helperSocket = null
             pool?.shutdownNow()
             pool = null
         }
         candidates = emptyList()
+        helperCandidates = emptyList()
     }
 
-    private fun acceptLoop(ss: ServerSocket, exec: ExecutorService) {
+    /** lane 0 = chat/session front, lane 1 = helpers front. */
+    private fun acceptLoop(ss: ServerSocket, exec: ExecutorService, lane: Int) {
         while (!ss.isClosed) {
             val client = try { ss.accept() } catch (_: Exception) { break }
-            try { exec.execute { handleClient(client) } } catch (_: Exception) { runCatching { client.close() } }
+            try { exec.execute { handleClient(client, lane) } } catch (_: Exception) { runCatching { client.close() } }
         }
     }
 
-    private fun connectRoute(): Socket? {
-        for ((h, p) in candidates) {
+    private fun connectRoute(lane: Int): Socket? {
+        for ((h, p) in if (lane == 1) helperCandidates else candidates) {
             val s = Socket()
             try {
                 s.tcpNoDelay = true
@@ -529,7 +633,7 @@ object Egress {
         Thread({ pipe(up, client, done) }, "egress-u2c").apply { isDaemon = true; start() }
     }
 
-    private fun handleClient(client: Socket) {
+    private fun handleClient(client: Socket, lane: Int) {
         var upstream: Socket? = null
         try {
             client.soTimeout = 5000
@@ -538,7 +642,7 @@ object Egress {
             if (first < 0) { runCatching { client.close() }; return }
             // Anything that does not start with an HTTP method is not a proxy request: relay it untouched.
             if (first !in 'A'.code..'Z'.code) {
-                val up = connectRoute() ?: run { runCatching { client.close() }; return }
+                val up = connectRoute(lane) ?: run { runCatching { client.close() }; return }
                 upstream = up
                 up.getOutputStream().write(first)
                 up.getOutputStream().flush()
@@ -584,7 +688,7 @@ object Egress {
                 tunnel(client, direct)
                 return
             }
-            val up = connectRoute() ?: run { runCatching { client.close() }; return }
+            val up = connectRoute(lane) ?: run { runCatching { client.close() }; return }
             upstream = up
             up.getOutputStream().write(head)
             up.getOutputStream().flush()

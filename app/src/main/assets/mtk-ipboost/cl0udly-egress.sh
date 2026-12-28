@@ -88,6 +88,16 @@ case "$cmd" in
     printf 'PROXY_URL=%s\n' "${PROXY_URL:-}"
     exit "$rc"
     ;;
+  helper-up)
+    # Lane de helpers: segunda saida WARP com IP proprio, no slot que a rota principal nao usa.
+    PROXY_URL=""
+    if [ "$EGRESS" = WARP ] && ipb_helper_start "${3:-}"; then rc=0; else rc=$?; fi
+    exit "$rc"
+    ;;
+  helper-stop)
+    ipb_helper_stop
+    exit 0
+    ;;
   burn)
     arg="${2:-}"
     k=$(ipb_ip_key "$arg" 2>/dev/null || true)

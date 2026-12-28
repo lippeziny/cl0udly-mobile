@@ -23,6 +23,7 @@ import android.provider.AlarmClock
 import android.provider.MediaStore
 import app.ocmobile.Graph
 import app.ocmobile.R
+import app.ocmobile.runtime.Egress
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -376,7 +377,28 @@ object PhoneBridge {
             Tool("remote_agents", "Run a team of agents on a phone",
                 "Run up to 5 tasks in parallel on a paired phone. Each task runs there in its own chat with the Jailbreak agent (or the agent you pass) and all answers come back here. Use this to split work: keep orchestration on this phone (for example 5 local subagents) and fan out up to 5 more tasks per paired phone with this tool. Returns each task's id, status and full answer.",
                 schema(listOf("tasks"), "device" to ("string" to "Paired phone name, codename or id from remote_devices; blank = first paired phone"), "tasks" to ("string" to "JSON array of task prompts, at most 5, e.g. [\"task one\",\"task two\"] (newline-separated text also accepted)"), "agent" to ("string" to "Agent name on the other phone (default Jailbreak)"))) { a -> runRemoteAgents(a) },
+            Tool("lane_agents", "Run helpers on the helper lane",
+                "Run up to 5 helper tasks in parallel on this phone, each in its own session, through the helpers exit lane: when Settings → New IP has \"Helpers on a separate IP\" on, the helpers leave through a different IP than this chat; otherwise through the chat's own route. Use this instead of the task tool to hand out parts of the work when helpers are on a separate IP. Returns each task and its answer.",
+                schema(listOf("tasks"), "tasks" to ("string" to "JSON array of task prompts, at most 5, e.g. [\"task one\",\"task two\"] (newline-separated text also accepted)"), "agent" to ("string" to "Agent name for the helpers (default: the current agent)"))) { a -> runLaneAgents(a) },
         )
+    }
+
+    // ---------- helpers lane (same phone, second exit IP) ----------
+
+    private suspend fun runLaneAgents(a: JsonObject): String {
+        val raw = a.s("tasks")?.trim().orEmpty()
+        val tasks = if (raw.startsWith("[")) {
+            val arr = runCatching { org.json.JSONArray(raw) }.getOrElse { error("tasks must be a JSON array of strings") }
+            (0 until arr.length()).map { arr.get(it).toString().trim() }.filter { it.isNotBlank() }
+        } else raw.split('\n').map { it.trim() }.filter { it.isNotBlank() }
+        if (tasks.isEmpty()) error("tasks is required")
+        if (tasks.size > AgentLane.MAX_TASKS) error("at most ${AgentLane.MAX_TASKS} tasks at once")
+        val st = Egress.state.value
+        val lane = if (Graph.prefs.egressSplitHelpers && st.helperReady) "helpers lane, IP ${st.helperIp.ifBlank { "?" }}" else "chat route, IP ${st.ip.ifBlank { "off" }}"
+        val outs = AgentLane.runAll(tasks, a.s("agent"))
+        return "Egress: $lane\n\n" + outs.mapIndexed { i, o ->
+            "### ${i + 1}. ${o.task.take(160)}\n${if (o.ok) o.text else "failed: ${o.text}"}"
+        }.joinToString("\n\n")
     }
 
     // ---------- paired phones ----------

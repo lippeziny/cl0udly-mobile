@@ -237,11 +237,14 @@ object Team {
         val names = list.entries.joinToString("\n") { (k, v) -> "- $k — " + ((v["description"] as? JsonPrimitive)?.content ?: "") + " (" + cost(refOf(k)) + ")" } +
             "\nThe user approves each helper the first time it is used. Prefer free and subscription helpers; paid ones spend the user's money." +
             (budget()?.let { "\n$it" } ?: "")
+        val split = Graph.prefs.egressSplitHelpers && app.ocmobile.runtime.Egress.state.value.helperReady
+        val how = if (split) "lane_agents (a JSON array of up to 5 tasks; each runs as a helper session on the helpers exit lane, a different IP than this chat — do not use the task tool while helpers are on a separate IP)" // i18n-ignore
+        else "the task tool" // i18n-ignore
         return listOfNotNull(when (mode) {
-            "manual" -> "You lead a team. Split the task and hand parts to these subagents with the task tool " + // i18n-ignore
-                "(run independent parts in parallel, several task calls in one message), then check and combine their results:\n$names" // i18n-ignore
+            "manual" -> "You lead a team. Split the task and hand parts to these subagents with $how " + // i18n-ignore
+                "(run independent parts in parallel, several calls in one message), then check and combine their results:\n$names" // i18n-ignore
             else -> "You can lead a team of up to $max helpers. First decide whether the task needs help at all — for small tasks do it yourself. " + // i18n-ignore
-                "If it does, split it into self-contained parts and hand them out with the task tool (several task calls in one message run in parallel). " + // i18n-ignore
+                "If it does, split it into self-contained parts and hand them out with $how (several calls in one message run in parallel). " + // i18n-ignore
                 "Pick a stronger model for hard parts and a faster one for simple parts. Then check and combine the results. Helpers:\n$names" // i18n-ignore
         }, BRIEF, manage()).joinToString("\n\n")
     }
