@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.17](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.16...v0.0.17) (2026-12-28)
+
+
+### Features
+
+* sync upstream v0.0.5 beta-1 fixes without dropping fork changes ([8e42268](https://github.com/lippeziny/cl0udly-mobile/commit/8e4226859246f6680f93bf8ecd40c700ffd9b56c))
+
 ## [0.0.16](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.15...v0.0.16) (2026-12-28)
 
 
