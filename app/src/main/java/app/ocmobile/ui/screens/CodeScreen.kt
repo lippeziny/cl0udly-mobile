@@ -59,6 +59,7 @@ import app.ocmobile.data.PairLink
 import app.ocmobile.data.RemoteShare
 import app.ocmobile.data.RemoteTask
 import app.ocmobile.data.RemoteTasks
+import app.ocmobile.runtime.Tailscale
 import app.ocmobile.ui.Nav
 import app.ocmobile.ui.Route
 import app.ocmobile.ui.components.Ico
@@ -102,6 +103,8 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
     val online by RemoteTasks.online.collectAsState()
     var addPhone by remember { mutableStateOf(false) }
     var shareSheet by remember { mutableStateOf(false) }
+    val ts by Tailscale.state.collectAsState()
+    var tsSheet by remember { mutableStateOf(false) }
     var sendPeer by remember { mutableStateOf<Peer?>(null) }
     var peerMenu by remember { mutableStateOf<Peer?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -172,6 +175,19 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
                                 }
                             },
                         )
+                        SettingsRow(
+                            "Tailscale",
+                            subtitle = when {
+                                Graph.prefs.tailscaleKey.isBlank() -> "Optional · reachable away from home"
+                                ts.online -> "Connected · " + ts.host.ifBlank { ts.ip }
+                                ts.starting -> ts.message.ifBlank { "Connecting…" }
+                                ts.message.isNotBlank() -> ts.message
+                                Graph.prefs.remoteShareOn -> "Waiting for the local server"
+                                else -> "Ready · connects while sharing"
+                            },
+                            icon = Ic.Globe,
+                            onClick = { tsSheet = true },
+                        )
                         if (Graph.prefs.remoteShareOn) {
                             SettingsRow(
                                 "Pairing code",
@@ -229,6 +245,7 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
         Pill("New session", { nav.push(Route.NewCode) }, Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 24.dp).androidNavPad(), icon = Ic.Plus)
     }
     if (addDevice) AddDeviceSheet { addDevice = false }
+    if (tsSheet) TailscaleSheet { tsSheet = false }
     deviceMenu?.let { d ->
         OcSheet({ deviceMenu = null }, d.name) {
             Column(Modifier.padding(bottom = 16.dp)) {
@@ -476,6 +493,42 @@ private fun SharePhoneSheet(onDismiss: () -> Unit) {
                 SmallButton("New code", { RemoteShare.revokeToken() })
             }
             Txt("A new code revokes the old pairing token. Phones already paired need the new code.", size = 13.sp, color = c.textDim)
+        }
+    }
+}
+
+@Composable
+private fun TailscaleSheet(onDismiss: () -> Unit) {
+    val c = Oc.c
+    val ts by Tailscale.state.collectAsState()
+    var key by remember { mutableStateOf(Graph.prefs.tailscaleKey) }
+    val saved = Graph.prefs.tailscaleKey.isNotBlank()
+    OcSheet(onDismiss, "Tailscale", skipHalf = false) {
+        Column(
+            Modifier.imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Txt("Optional. With a Tailscale key this phone joins your tailnet while Share this phone is on, so paired phones reach it from anywhere. Without a key sharing stays on the local network.", size = 16.sp, color = c.textDim, lineHeight = 22.sp)
+            OcTextField(key, { key = it }, placeholder = "tskey-auth-… or tskey-api-…", password = true, mono = true)
+            Txt("An auth key (tskey-auth-…) connects directly. An API access token (tskey-api-…) creates a one-use auth key only when the node needs to log in.", size = 14.sp, color = c.textDim, lineHeight = 20.sp)
+            if (saved) {
+                val line = when {
+                    ts.online -> "Connected · " + ts.host.ifBlank { ts.ip }
+                    ts.starting -> ts.message.ifBlank { "Connecting…" }
+                    ts.message.isNotBlank() -> ts.message
+                    else -> "Saved · connects while Share this phone is on"
+                }
+                Txt(line, size = 15.sp, color = if (ts.message.isNotBlank() && !ts.online && !ts.starting) c.danger else c.textDim)
+            }
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (saved) SmallButton("Remove key", { Tailscale.clearKey(); key = "" })
+                    SmallButton("Save", {
+                        Tailscale.setKey(key)
+                        onDismiss()
+                    }, filled = true)
+                }
+            }
         }
     }
 }

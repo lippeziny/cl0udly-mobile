@@ -388,6 +388,7 @@ class Prefs(ctx: Context) {
     /** Paired phones: let other devices send tasks to this phone. */
     var remoteShareOn by bool("remote_share_on", false)
     var remoteShareToken by str("remote_share_token", "")
+    var tailscaleKey by str("tailscale_key", "")
     var remotePeersJson by str("remote_peers", "[]")
     var remoteTasksJson by str("remote_tasks", "[]")
 }

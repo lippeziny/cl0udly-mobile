@@ -10,6 +10,7 @@ import app.ocmobile.BuildConfig
 import app.ocmobile.Graph
 import app.ocmobile.api.OpenCodeApi
 import app.ocmobile.runtime.Egress
+import app.ocmobile.runtime.Tailscale
 import app.ocmobile.runtime.RuntimeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -105,6 +106,12 @@ object RemoteShare {
             val want = Graph.prefs.remoteShareOn && Graph.runtime.state.value is RuntimeState.Running
             if (want) startLocked() else stopLocked()
         }
+        Tailscale.reconcile()
+    }
+
+    /** Rebuild the advertised URLs and pairing payloads, e.g. after the tailnet node comes online. */
+    fun refresh() {
+        synchronized(lock) { refreshLocked() }
     }
 
     private fun startLocked() {
@@ -167,6 +174,7 @@ object RemoteShare {
                 }
             }
         }
+        Tailscale.shareUrl()?.let { found += it }
         return found.distinct().sortedBy { url ->
             val ip = url.substringAfter("://").substringBefore(':')
             when {
