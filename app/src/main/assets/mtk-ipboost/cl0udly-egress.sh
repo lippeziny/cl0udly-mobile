@@ -89,7 +89,9 @@ case "$cmd" in
     exit "$rc"
     ;;
   burn)
-    ipb_burn_add "${2:-}" manual
+    arg="${2:-}"
+    k=$(ipb_ip_key "$arg" 2>/dev/null || true)
+    ipb_burn_add "${k:-$arg}" manual
     exit 0
     ;;
   status)

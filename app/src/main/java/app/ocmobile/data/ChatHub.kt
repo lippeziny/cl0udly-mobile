@@ -889,8 +889,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                             runCatching { resumeOnNewIp(waiting) }
                         }
                     }
-                } catch (e: Exception) {
-                    addLog(e.message)
+                } catch (_: Exception) {
                 } finally {
                     switching = false
                     if (fellBack) {

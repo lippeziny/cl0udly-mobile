@@ -141,6 +141,7 @@ object Egress {
                     message = when (clean) { true -> "clean"; false -> "limit"; else -> "" },
                 )
             }
+            if (clean != false) EgressLimit.onClean(ip)
         }
     }
 
@@ -215,7 +216,6 @@ object Egress {
         Graph.prefs.egressPreset = preset
         if (preset == "off") {
             EgressLimit.reset()
-            EgressLimit.persist()
             mutex.withLock { withContext(Dispatchers.IO) { stopAllLocked() } }
             _state.update { State(preset = "off") }
         } else {
@@ -237,10 +237,6 @@ object Egress {
             return false
         }
         loadCache()
-        // start estimated-limit timer if this rotation was triggered by a free‑model limit
-        if (rotate && chat.isNotBlank()) EgressLimit.onLimit(System.currentTimeMillis())
-        // preserve the timer if a clean IP was cached
-        if (_state.value.clean != false) EgressLimit.onClean(_state.value.ip, System.currentTimeMillis())
         val before = _state.value
         // Already verified on this preset: confirm the route still answers before trusting it.
         if (!rotate && before.preset == preset && before.phase == "ready") {
@@ -275,6 +271,7 @@ object Egress {
         var clean: Boolean? = null
         var failMsg = ""
         var lastIp = before.ip.trim()
+        if (rotate && chat.isNotBlank()) EgressLimit.onLimit()
         for (attempt in 1..MAX_TRIES) {
             val doRotate = rotate || attempt > 1
             _state.update {
@@ -335,8 +332,9 @@ object Egress {
                 continue
             }
             val newIp = t.ip.trim()
-            if (doRotate && lastIp.isNotBlank() && newIp == lastIp) {
-                addLog("$preset: exit is still $newIp — asking for another")
+            // the free-model limit follows the /64 (and the engine's seen list keys on it), not the full address
+            if (doRotate && ipKey(lastIp).isNotBlank() && ipKey(newIp) == ipKey(lastIp)) {
+                addLog("$preset: exit is still on ${ipKey(newIp)} — asking for another")
                 failMsg = "The exit IP did not change"
                 continue
             }
@@ -365,7 +363,7 @@ object Egress {
                     message = when (clean) { true -> "clean"; false -> "limit"; else -> "" },
                 )
             }
-            EgressLimit.onClean(_state.value.ip, now)
+            if (clean != false) EgressLimit.onClean(_state.value.ip, now)
             if (clean != true) addLog("route ready: ${_state.value.ip} ${_state.value.loc}".trim())
             else addLog("clean IP ${_state.value.ip} ${_state.value.loc} ${_state.value.backend}".trim())
             saveCache()
@@ -441,10 +439,25 @@ object Egress {
     /** Remembers the exit that just failed the probe, so the engine never picks it again. */
     private fun burnExit(ip: String) {
         if (ip.isBlank()) return
-        val safe = ip.filter { it.isLetterOrDigit() || it == ':' || it == '.' }
+        val key = ipKey(ip).ifBlank { ip }
+        val safe = key.filter { it.isLetterOrDigit() || it == ':' || it == '.' }
         if (safe.isEmpty()) return
         val (rc, _) = guestRun("bash $WRAPPER burn $safe", 20_000)
-        if (rc != 0) addLog("could not burn $ip (rc=$rc)")
+        if (rc != 0) addLog("could not burn $key (rc=$rc)")
+    }
+
+    /** The engine's /64 key for IPv6 (first four hextets, zeros trimmed); /24 for IPv4. */
+    private fun ipKey(ip: String): String {
+        val s = ip.trim().lowercase()
+        if (s.isEmpty()) return ""
+        if (!s.contains(':')) {
+            val p = s.substringBefore('%').split('.')
+            return if (p.size >= 3) p.take(3).joinToString(".") else s
+        }
+        val addr = s.substringBefore('%')
+        val head = addr.substringBefore("::")
+        val hextets = head.split(':').filter { it.isNotEmpty() }
+        return hextets.take(4).joinToString(":") { it.trimStart('0').ifEmpty { "0" } }
     }
 
     private fun stopAllLocked() {

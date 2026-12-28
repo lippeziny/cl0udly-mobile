@@ -1,144 +1,122 @@
 package app.ocmobile.ui.components
 
-import androidx.compose.animation.*
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.foundation.Background
-import androidx.compose.foundation.clickable.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberSelection
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
-import androidx.compose.runtime.*
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawArc
-import androidx.compose.ui.draw.drawText
-import androidx.compose.ui.geometry.{Offset, Size}
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.px
-import androidx.compose.ui.unit.textSp
-import androidx.compose.ui.unit.textSize
-import androidx.compose.ui.util.rememberInfiniteTransition
-import androidx.compose.ui.unit.IntOffset
-import app.ocmobile.ui.theme.Ic
-import app.ocmobile.ui.theme.Mo
-import app.ocmobile.ui.theme.Oc
+import app.ocmobile.Graph
+import app.ocmobile.data.I18n
 import app.ocmobile.runtime.Egress
 import app.ocmobile.runtime.EgressLimit
-import kotlin.math.abs
+import app.ocmobile.ui.Nav
+import app.ocmobile.ui.Route
+import app.ocmobile.ui.theme.Ic
+import app.ocmobile.ui.theme.Oc
+import app.ocmobile.ui.theme.rememberMotionEnabled
+import kotlinx.coroutines.delay
 
 /**
- * Circular free‑model limit consumption indicator.
- * Place it in the top‑bar alongside UsageRing (bare = true for the joined pill).
+ * Estimated free-model limit for the current exit IP: fills over time toward 100 %, blinks when
+ * the limit hits, shows a small check while the IP answered cleanly. Tap opens the New IP screen.
  */
 @Composable
 fun EgressRing(nav: Nav, bare: Boolean = false) {
-    // Visible only when the egress preset is not “off”
-    val preset = remember { Graph.prefs.egressPreset }
+    val eg by Egress.state.collectAsState()
+    val limit by EgressLimit.state.collectAsState()
+    val preset = if (eg.preset != "off") eg.preset else Graph.prefs.egressPreset
     if (preset == "off") return
-
-    val limitState by EgressLimit.state.collectAsState()
-    val egressState by Egress.state.collectAsState()
-
-    // Animated progress 0..1 (smooth between StateFlow emissions)
-    val prog by animateFloatAsState(
-        target = EgressLimit.progress(),
-        tween(200)
-    )
-
-    // Blink control when the limit is hit and we are swapping IP
-    val isLimited = limitState.limited
-    val isClean = egressState.clean == true && EgressLimit.startedAt > 0
-
-    // Tap target: 48dp circle
-    val size = if (bare) 24.dp else 48.dp
-
-    // The ring itself is about 22dp inside the touch area
-    val ringSize = minOf(size.width, size.height) * 0.45f
-
-    // Tap handler opens the Egress screen
-    if (!bare) {
-        Modifier
-            .size(48.dp)
-            .clickable { nav.push(Route.Egress) }
-    }
-
-    // Draw the ring
-    Canvas(
-        modifier = Modifier
-            .size(ringSize)
-            .background(
-                if (bare) null else MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(ringSize / 2f)
-            )
-    ) {
-        // Remember infinite transition for blinking when limited
-        val t = rememberInfiniteTransition(label = "egress_ring")
-
-        // Determine ring color and content based on state
-        if (isLimited) {
-            // Full ring, blinking while swapping IP
-            val alpha by t.tween(
-                1f, // start
-                0.25f, // end
-                mode = RepeatMode.Reverse
-            )
-            val color = when {
-                egressState.phase == "error" -> Oc.c.danger
-                else -> Oc.c.warn
-            }
-            // full arc 360°
-            drawArc(
-                color.copy(alpha = alpha),
-                -90f,
-                360f,
-                false,
-                Offset(ringSize / 2f, ringSize / 2f),
-                Size(ringSize, ringSize),
-                style = Stroke(2.5f, cap = StrokeCap.Round),
-            )
-        } else if (isClean) {
-            // Progress arc with OK check in center
-            // color shifts from accent → warn → danger as progress → 1
-            val ringColor = when (prog) {
-                in 0f..0.5f -> Oc.c.accent
-                in 0.5f..0.8f -> Oc.c.warn
-                else -> Oc.c.danger
-            }
-            // progress arc from -90° clockwise
-            drawArc(
-                ringColor,
-                -90f,
-                360f * prog.minOf(1f),
-                false,
-                Offset(ringSize / 2f, ringSize / 2f),
-                Size(ringSize, ringSize),
-                style = Stroke(2.5f, cap = StrokeCap.Round),
-            )
-            // center OK check icon
-            val checkSize = minOf(ringSize.width, ringSize.height) * 0.4f
-            val checkOffset = Offset(ringSize / 2f - checkSize / 2f, ringSize / 2f - checkSize / 2f)
-            Icon(
-                Ic.Check,
-                tint = androidx.compose.ui.graphics.Color.White,
-                size = checkSize.dp,
-                offset = checkOffset,
-            )
-        } else {
-            // Not limited, not clean yet (e.g. starting up) – subtle pulsing empty ring
-            val alpha by rememberInfiniteTransition(label = "egress_ring_pulse").tween(
-                0.2f,
-                1f,
-                mode = RepeatMode.Reverse
-            )
-            drawArc(
-                Oc.c.textDim.copy(alpha = alpha),
-                -90f,
-                360f * 0.1f, // tiny progress
-                false,
-                Offset(ringSize / 2f, ringSize / 2f),
-                Size(ringSize, ringSize),
-                style = Stroke(2.5f, cap = StrokeCap.Round),
-            )
+    val c = Oc.c
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(limit.limited, limit.ip, limit.startedAt) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(500)
         }
+    }
+    val limited = limit.limited
+    val busy = eg.phase == "rotating" || eg.phase == "starting" || eg.phase == "verifying"
+    val errored = eg.phase == "error"
+    val prog = when {
+        limited -> 1f
+        busy || errored -> 0f
+        else -> limit.progress(now)
+    }
+    val col = when {
+        limited -> if (busy) c.warn else c.danger
+        errored || busy -> c.textDim
+        prog >= 0.9f -> c.danger
+        prog >= 0.7f -> c.warn
+        else -> c.accent
+    }
+    val pulse = if (rememberMotionEnabled()) rememberInfiniteTransition(label = "egress_pulse")
+        .animateFloat(1f, 0.25f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "egress_pulse_alpha") else null
+    val p = pulse?.value ?: 1f
+    val alpha = when {
+        limited -> p                       // blink while the limit swaps the IP
+        busy -> 0.45f + 0.55f * p          // subtle pulse while a manual swap starts
+        errored -> 0.35f
+        else -> 1f
+    }
+    val showCheck = !limited && !busy && !errored && eg.clean == true
+    val cloudLook = Oc.look.id == "kimi" || Oc.look.id == "cloud"
+    val ring = if (Oc.look.id == "hairline") 20.dp else 22.dp
+    val stroke = if (Oc.look.id == "hairline") 1.5.dp else 2.5.dp
+    Box(
+        Modifier
+            .size(if (cloudLook) 48.dp else 44.dp)
+            .clip(CircleShape)
+            .then(
+                if (cloudLook && !bare) Modifier.background(c.surfaceHigh.copy(alpha = 0.7f)).border(1.dp, c.border, CircleShape)
+                else Modifier
+            )
+            .tap(onClick = { nav.push(Route.Egress) })
+            .semantics { contentDescription = I18n.t("IP limit") },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(ring)) {
+            val w = stroke.toPx()
+            val d = size.minDimension
+            val center = Offset(size.width / 2f, size.height / 2f)
+            drawCircle(c.text.copy(alpha = 0.12f), radius = (d - w) / 2f, center = center, style = Stroke(w))
+            if (prog > 0.004f) {
+                drawArc(
+                    col.copy(alpha = alpha),
+                    -90f,
+                    360f * prog.coerceIn(0f, 1f),
+                    false,
+                    topLeft = Offset((size.width - d) / 2f + w / 2f, (size.height - d) / 2f + w / 2f),
+                    size = Size(d - w, d - w),
+                    style = Stroke(w, cap = StrokeCap.Round),
+                )
+            } else {
+                // empty ring still reads as a meter: dot where the arc starts
+                drawCircle(col.copy(alpha = alpha), w / 2f, Offset(size.width / 2f, w / 2f))
+            }
+        }
+        if (showCheck) Ico(Ic.Check, tint = col, size = 12.dp)
     }
 }

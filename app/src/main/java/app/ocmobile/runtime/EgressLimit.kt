@@ -1,10 +1,10 @@
 package app.ocmobile.runtime
 
+import app.ocmobile.Graph
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.Synchronized
 
 /**
  * Estimated consumption of the free-model limit for the current exit IP.
@@ -13,164 +13,130 @@ import java.util.concurrent.Synchronized
  * The UI reads `EgressLimit.state` (StateFlow) to drive a progress ring:
  *   - fills over time toward 100 %,
  *   - 100 % + blinking when the free-model limit actually hits,
- *   - resets and shows OK when a clean IP is ready.
+ *   - resets and shows clean when the new IP answers the probe.
  */
 object EgressLimit {
-
-    /** Lifetime estimate when there is no swap history yet (30 min). */
-    const val DEFAULT_MS = 30 * 60_000L
-    /** Keep only the last N samples for the average. */
+    const val DEFAULT_MS = 1_800_000L
     const val MAX_SAMPLES = 5
-
-    /** Internal mutable state protected by a Synchronized lock. */
-    @Volatile private var _state = State()
-    private val lock = Any()
+    private const val MIN_LIFETIME_MS = 30_000L
+    private const val MIN_SAMPLE_MS = 60_000L
+    private const val MAX_SAMPLE_MS = 21_600_000L
 
     data class State(
-        /** true when a free-model 429 hit the current IP and no clean IP is ready yet. */
         val limited: Boolean = false,
-        /** IP the current cycle belongs to. */
         val ip: String = "",
-        /** epoch ms when the current clean IP became active; 0 when unknown. */
         val startedAt: Long = 0,
-        /** estimated lifetime of one IP before the limit; DEFAULT_MS when no history. */
         val avgMs: Long = DEFAULT_MS,
-        /** lifetimes (ms) of recent IPs that ended on a limit, trimmed to MAX_SAMPLES. */
         val samples: List<Long> = emptyList(),
-    )
-
-    /** StateFlow observed by the UI. */
-    val state: StateFlow<State>
-        get() = _state
-
-    /** True while the free-model limit has been hit on the current IP and the ring should be full/blinking. */
-    var limited get() = _state.limited
-
-    /** IP the current cycle belongs to. */
-    var ip get() = _state.ip
-
-    /** epoch ms when the current clean IP became active; 0 when unknown. */
-    var startedAt get() = _state.startedAt
-
-    /** estimated lifetime of one IP before the limit; DEFAULT_MS when no history. */
-    var avgMs get() = _state.avgMs
-
-    /** lifetimes (ms) of recent IPs that ended on a limit, trimmed to MAX_SAMPLES. */
-    var samples get() = _state.samples
-
-    /** Compute progress 0..1 from now vs avgMs. Returns 1f while limited. */
-    fun progress(now: Long = System.currentTimeMillis()): Float {
-        if (limited) return 1f
-        if (startedAt <= 0) return 0f
-        val elapsed = (now - startedAt).toFloat()
-        val prog = elapsed / avgMs.coerceIn(0f, 1f)
-        return prog.coerceIn(0f, 1f)
-    }
-
-    /** Call once when a free-model limit is detected on the current IP (429 / usage cap). */
-    fun onLimit(now: Long = System.currentTimeMillis()) {
-        synchronized(lock) {
-            if (limited) return // already limited
-            val lifetime = if (startedAt > 0 && !ip.isBlank()) {
-                now - startedAt
-            } else 0L
-            if (lifetime >= 30_000L) {
-                // record this IP's lifetime
-                val updated = mutableListOf(samples) + lifetime
-                // keep last MAX_SAMPLES and clamp extreme outliers to reasonable bounds
-                val clamped = updated
-                    .map { it.coerceIn(60_000L, 21_600_000L) }
-                val trimmed = clamped.takeLast(MAX_SAMPLES)
-                val mean = trimmed.average() ?: DEFAULT_MS
-                _state = State(
-                    limited = true,
-                    ip = ip,
-                    startedAt = startedAt,
-                    avgMs = mean,
-                    samples = trimmed,
-                )
-            } else {
-                // too short a lifetime to count; keep limited false but keep timer starting
-                _state = State(
-                    limited = true,
-                    ip = ip,
-                    startedAt = startedAt,
-                    avgMs = DEFAULT_MS,
-                    samples = samples,
-                )
-            }
+    ) {
+        /** 0..1: time on this IP divided by the average lifetime of the recent ones. 1 while limited. */
+        fun progress(now: Long = System.currentTimeMillis()): Float {
+            if (limited) return 1f
+            if (startedAt <= 0L) return 0f
+            return ((now - startedAt).toFloat() / avgMs).coerceIn(0f, 1f)
         }
     }
 
-    /** Call when a clean exit IP is ready (new IP after a swap, or first start). */
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State>
+        get() {
+            ensureLoaded()
+            return _state
+        }
+
+    private val lock = Any()
+    @Volatile private var loaded = false
+
+    /** Kept for OcApp.init; the same lazy load as the first read of [state]. */
+    fun loadFromPrefs() = ensureLoaded()
+
+    /** Object-level alias used by existing callers; delegates to [State.progress]. */
+    fun progress(now: Long = System.currentTimeMillis()): Float = state.value.progress(now)
+
+    /** A chat just hit the free-model limit on the current IP. */
+    fun onLimit(now: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val s = _state.value
+            if (s.limited) return
+            val lifetime = now - s.startedAt
+            val next = if (s.ip.isNotBlank() && s.startedAt > 0L && lifetime >= MIN_LIFETIME_MS) {
+                val samples = (s.samples + lifetime).takeLast(MAX_SAMPLES)
+                s.copy(limited = true, samples = samples, avgMs = averageOf(samples))
+            } else {
+                s.copy(limited = true)
+            }
+            _state.value = next
+            persistLocked()
+        }
+    }
+
+    /** The IP answered cleanly: stop blinking and (re)start the timer on this IP. */
     fun onClean(ip: String, now: Long = System.currentTimeMillis()) {
         synchronized(lock) {
-            limited.also { if (it) return } // keep previously set limited if already limited
-            val curIp = _state.ip
-            val curStarted = _state.startedAt
-            // idempotent: if same IP and already have a running timer, keep it across restarts
-            if (ip == curIp && curStarted > 0) return
-            _state = State(
-                limited = false,
-                ip = ip,
-                startedAt = now,
-                avgMs = _state.avgMs,
-                samples = _state.samples,
+            ensureLoadedLocked()
+            val s = _state.value
+            if (!s.limited && s.ip == ip && s.startedAt > 0L) return
+            val started = if (now > 0L) now else System.currentTimeMillis()
+            _state.value = s.copy(limited = false, ip = ip, startedAt = started)
+            persistLocked()
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            loaded = true
+            _state.value = State()
+            runCatching { Graph.prefs.egressLimit = "" }
+        }
+    }
+
+    private fun ensureLoaded() {
+        if (loaded) return
+        synchronized(lock) { ensureLoadedLocked() }
+    }
+
+    private fun ensureLoadedLocked() {
+        if (loaded) return
+        val raw = runCatching { Graph.prefs.egressLimit }.getOrNull() ?: return
+        loaded = true
+        if (raw.isBlank()) return
+        runCatching {
+            val o = JSONObject(raw)
+            val arr = o.optJSONArray("samples")
+            val samples = ArrayList<Long>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val v = runCatching { arr.getLong(i) }.getOrNull()
+                    if (v != null) samples.add(v)
+                }
+            }
+            val kept = samples.takeLast(MAX_SAMPLES)
+            _state.value = State(
+                limited = o.optBoolean("limited", false),
+                ip = o.optString("ip", ""),
+                startedAt = o.optLong("startedAt", 0L),
+                avgMs = averageOf(kept),
+                samples = kept,
             )
         }
     }
 
-    /** Reset all counters (called when preset is turned off). */
-    fun reset() {
-        synchronized(lock) {
-            _state = State()
-        }
-    }
+    private fun averageOf(samples: List<Long>): Long =
+        if (samples.isEmpty()) DEFAULT_MS
+        else (samples.sum() / samples.size).coerceIn(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
 
-    /** Persist state to prefs; called from UI or after mutations. */
-    fun persist() {
-        synchronized(lock) {
-            try {
-                val o = JSONObject()
-                o.put("ip", _state.ip)
-                o.put("startedAt", _state.startedAt)
-                o.put("limited", _state.limited)
-                val arr = JSONArray()
-                for (s in _state.samples) arr.put(s)
-                o.put("samples", arr)
-                o.put("avgMs", _state.avgMs)
-                Graph.prefs.egressLimit = o.toString()
-            } catch (_: Exception) {
-                // keep running if prefs not ready yet
-            }
-        }
-    }
-
-    /** Load state from prefs; call once on startup. */
-    fun loadFromPrefs() {
-        synchronized(lock) {
-            try {
-                val raw = Graph.prefs.egressLimit
-                if (raw.isBlank()) return
-                val o = JSONObject(raw)
-                val ip = o.optString("ip")
-                val startedAt = o.optLong("startedAt", 0L)
-                val limited = o.optBoolean("limited", false)
-                val arr = o.optJSONArray("samples")
-                val samples = if (arr != null) {
-                    (0 until arr.length()).map { arr.getLong(it) }.coerceIn(60_000L, 21_600_000L)
-                } else emptyList()
-                val avgMs = if (samples.isNotBlank()) samples.average() else DEFAULT_MS
-                _state = State(
-                    limited = limited,
-                    ip = ip.isNotBlank() ? ip : "",
-                    startedAt = startedAt,
-                    avgMs = avgMs,
-                    samples = samples,
-                )
-            } catch (_: Exception) {
-                // keep defaults if prefs corrupted
-            }
+    private fun persistLocked() {
+        runCatching {
+            val s = _state.value
+            val arr = JSONArray()
+            s.samples.forEach { arr.put(it) }
+            Graph.prefs.egressLimit = JSONObject()
+                .put("ip", s.ip)
+                .put("startedAt", s.startedAt)
+                .put("limited", s.limited)
+                .put("samples", arr)
+                .toString()
         }
     }
 }

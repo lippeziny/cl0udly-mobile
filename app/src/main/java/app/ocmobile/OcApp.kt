@@ -68,6 +68,7 @@ object Graph {
         app = a
         BugReport.recordCrashes(a)
         prefs = Prefs(a)
+        app.ocmobile.runtime.EgressLimit.loadFromPrefs()
         LangMaker.load()
         I18n.lang = prefs.language
         paths = RuntimePaths(a)

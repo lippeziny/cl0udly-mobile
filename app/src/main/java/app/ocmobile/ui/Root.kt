@@ -524,7 +524,6 @@ private fun Shell(rt: RuntimeState) {
               )
               val cur = nav.current
               if (cur == Route.Home || cur == Route.NewCode || cur == Route.Code || cur is Route.Chat) ServerBanner(rt)
-              }
           }
               androidx.compose.animation.AnimatedVisibility(
                   floatTabs, Modifier.align(Alignment.BottomCenter),
