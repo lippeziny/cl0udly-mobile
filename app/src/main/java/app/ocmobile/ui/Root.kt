@@ -101,6 +101,7 @@ import app.ocmobile.ui.screens.ProjectsScreen
 import app.ocmobile.ui.screens.ProvidersScreen
 import app.ocmobile.ui.screens.RecentsScreen
 import app.ocmobile.ui.screens.RemoteTasksScreen
+import app.ocmobile.ui.screens.RemoteChatScreen
 import app.ocmobile.ui.screens.ServerScreen
 import app.ocmobile.ui.screens.SettingsScreen
 import app.ocmobile.ui.screens.SetupScreen
@@ -549,7 +550,7 @@ private fun Shell(rt: RuntimeState) {
 
 /** A screen on its background, no wider than 720 dp on tablets and in landscape (phones are unchanged). */
 /** Screens where a swipe from the left pulls out the side menu. */
-private fun drawerSwipe(r: Route) = r == Route.Home || r == Route.NewCode || r is Route.Chat
+private fun drawerSwipe(r: Route) = r == Route.Home || r == Route.NewCode || r is Route.Chat || r is Route.RemoteChat
 
 @Composable
 private fun ScreenFrame(key: Route, settled: Boolean = false, content: @Composable () -> Unit) {
@@ -581,6 +582,7 @@ private fun RouteContent(r: Route, nav: Nav, open: () -> Unit) {
         Route.Edition -> EditionScreen(nav)
         Route.Winter -> app.ocmobile.ui.screens.WinterScreen(nav)
         is Route.Chat -> ChatScreen(r.id, nav, open)
+        is Route.RemoteChat -> RemoteChatScreen(r, nav, open)
         Route.Login -> LoginScreen(nav)
         is Route.ConsoleLogin -> ConsoleLoginScreen(r.method, nav)
         is Route.Connect -> ConnectScreen(r.providerId, nav)

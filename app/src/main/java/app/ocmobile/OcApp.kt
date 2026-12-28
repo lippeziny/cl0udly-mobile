@@ -18,6 +18,8 @@ import app.ocmobile.data.PhoneBridge
 import app.ocmobile.data.PairedPhones
 import app.ocmobile.data.RemoteShare
 import app.ocmobile.data.RemoteTasks
+import app.ocmobile.data.RemoteChats
+import app.ocmobile.data.LogDoctor
 import app.ocmobile.data.Widgets
 import app.ocmobile.data.Devices
 import app.ocmobile.data.ChatHub
@@ -108,6 +110,8 @@ object Graph {
         Scheduler.load(a)
         PairedPhones.load()
         RemoteTasks.load()
+        RemoteChats.ensureStarted()
+        LogDoctor.start()
         PhoneBridge.start()
         RemoteShare.init()
         scope.launch(Dispatchers.IO) { Widgets.load() }

@@ -105,6 +105,9 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
     var shareSheet by remember { mutableStateOf(false) }
     val ts by Tailscale.state.collectAsState()
     var tsSheet by remember { mutableStateOf(false) }
+    var memorySheet by remember { mutableStateOf(false) }
+    var renameDevice by remember { mutableStateOf(false) }
+    var peerRename by remember { mutableStateOf<Peer?>(null) }
     var sendPeer by remember { mutableStateOf<Peer?>(null) }
     var peerMenu by remember { mutableStateOf<Peer?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -176,6 +179,12 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
                             },
                         )
                         SettingsRow(
+                            "Codename",
+                            subtitle = Graph.prefs.deviceCodename.ifBlank { "This phone's name on the other phones" },
+                            icon = Ic.Edit,
+                            onClick = { renameDevice = true },
+                        )
+                        SettingsRow(
                             "Tailscale",
                             subtitle = when {
                                 Graph.prefs.tailscaleKey.isBlank() -> "Optional · reachable away from home"
@@ -199,6 +208,12 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
                         peers.forEach { p ->
                             PhoneRow(p, online[p.id] == true, { sendPeer = p }, { peerMenu = p })
                         }
+                        SettingsRow(
+                            "Share memory",
+                            subtitle = "Send or pull memory between paired phones",
+                            icon = Ic.Share,
+                            onClick = { memorySheet = true },
+                        )
                         Row(
                             Modifier.fillMaxWidth().background(c.surface).tap(scale = 1f) { addPhone = true }.padding(horizontal = 18.dp, vertical = 15.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -246,6 +261,9 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
     }
     if (addDevice) AddDeviceSheet { addDevice = false }
     if (tsSheet) TailscaleSheet { tsSheet = false }
+    if (memorySheet) MemoryShareSheet { memorySheet = false }
+    if (renameDevice) CodenameSheet("This phone", Graph.prefs.deviceCodename, "Other paired phones show this name for this device.") { Graph.prefs.deviceCodename = it.trim().take(32); renameDevice = false } { renameDevice = false }
+    peerRename?.let { p -> CodenameSheet(p.name, p.codename, "Shown on this phone for this paired phone.") { PairedPhones.setCodename(p.id, it.trim().take(32)); peerRename = null } { peerRename = null } }
     deviceMenu?.let { d ->
         OcSheet({ deviceMenu = null }, d.name) {
             Column(Modifier.padding(bottom = 16.dp)) {
@@ -272,6 +290,7 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
             Column(Modifier.padding(bottom = 16.dp)) {
                 Txt(p.url, Modifier.padding(horizontal = 24.dp, vertical = 8.dp), size = 15.sp, color = c.textDim)
                 SettingsRow("Send a task", subtitle = "Ask this phone's agent to do something", icon = Ic.Chat, onClick = { peerMenu = null; sendPeer = p })
+                SettingsRow("Edit codename", subtitle = p.codename.ifBlank { "Shown on this phone for " + p.name }, icon = Ic.Edit, onClick = { peerMenu = null; peerRename = p })
                 app.ocmobile.ui.components.ChoiceRow("Remove phone", false, { PairedPhones.remove(p.id); peerMenu = null }, icon = Ic.Trash)
             }
         }
@@ -417,6 +436,27 @@ private fun AddDeviceSheet(onDismiss: () -> Unit) {
 }
 
 @Composable
+private fun CodenameSheet(title: String, value: String, hint: String, onSave: (String) -> Unit, onDismiss: () -> Unit) {
+    val c = Oc.c
+    var text by remember { mutableStateOf(value) }
+    OcSheet(onDismiss, title, skipHalf = false) {
+        Column(
+            Modifier.imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Txt(hint, size = 16.sp, color = c.textDim, lineHeight = 22.sp)
+            OcTextField(text, { text = it }, placeholder = "Codename", mono = true)
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SmallButton("Cancel", { onDismiss() })
+                    SmallButton("Save", { onSave(text) }, filled = true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PhoneRow(p: Peer, online: Boolean, onClick: () -> Unit, onLong: () -> Unit) {
     val c = Oc.c
     Row(
@@ -428,8 +468,9 @@ private fun PhoneRow(p: Peer, online: Boolean, onClick: () -> Unit, onLong: () -
         }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
-            Txt(p.name, size = 16.sp, maxLines = 1)
-            Txt((if (online) "" else "Offline · ") + p.url.removePrefix("http://"), size = 13.sp, color = c.textDim, maxLines = 1, raw = true)
+            Txt(p.label, size = 16.sp, maxLines = 1)
+            val extra = if (p.codename.isNotBlank() && p.codename != p.name) p.name + " · " else ""
+            Txt((if (online) "" else "Offline · ") + extra + p.url.removePrefix("http://"), size = 13.sp, color = c.textDim, maxLines = 1, raw = true)
         }
         Box(Modifier.size(9.dp).clip(CircleShape).then(if (online) Modifier.background(c.text) else Modifier.border(1.5.dp, c.textDim, CircleShape)))
     }

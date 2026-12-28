@@ -25,6 +25,9 @@ import app.ocmobile.Graph
 import app.ocmobile.R
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -370,6 +373,9 @@ object PhoneBridge {
                 schema(listOf("id"), "id" to ("string" to "Task id returned by remote_task"))) { a -> remoteResult(a) },
             Tool("remote_task_result", "Remote task result", "Get the current status and result of a task sent with remote_task, by its id.",
                 schema(listOf("id"), "id" to ("string" to "Task id returned by remote_task"))) { a -> remoteResult(a) },
+            Tool("remote_agents", "Run a team of agents on a phone",
+                "Run up to 5 tasks in parallel on a paired phone. Each task runs there in its own chat with the Jailbreak agent (or the agent you pass) and all answers come back here. Use this to split work: keep orchestration on this phone (for example 5 local subagents) and fan out up to 5 more tasks per paired phone with this tool. Returns each task's id, status and full answer.",
+                schema(listOf("tasks"), "device" to ("string" to "Paired phone name, codename or id from remote_devices; blank = first paired phone"), "tasks" to ("string" to "JSON array of task prompts, at most 5, e.g. [\"task one\",\"task two\"] (newline-separated text also accepted)"), "agent" to ("string" to "Agent name on the other phone (default Jailbreak)"))) { a -> runRemoteAgents(a) },
         )
     }
 
@@ -382,7 +388,37 @@ object PhoneBridge {
         val online = RemoteTasks.online.value
         return peers.joinToString("\n") { p ->
             val state = if (online[p.id] == true) "online" else "offline"
-            "${p.name} | $state | ${p.url} | id: ${p.id}"
+            val name = if (p.codename.isNotBlank()) "${p.codename} (${p.name})" else p.name
+            "$name | $state | ${p.url} | id: ${p.id}"
+        }
+    }
+
+    private suspend fun runRemoteAgents(a: JsonObject): String {
+        val peer = resolvePeer(a.s("device").orEmpty())
+        val raw = a.s("tasks")?.trim().orEmpty()
+        val tasks = if (raw.startsWith("[")) {
+            val arr = runCatching { org.json.JSONArray(raw) }.getOrElse { error("tasks must be a JSON array of strings") }
+            (0 until arr.length()).map { arr.get(it).toString().trim() }.filter { it.isNotBlank() }
+        } else {
+            raw.split('\n').map { it.trim() }.filter { it.isNotBlank() }
+        }
+        if (tasks.isEmpty()) error("tasks is required")
+        if (tasks.size > 5) error("at most 5 tasks per call")
+        val agent = a.s("agent")?.trim()?.takeIf { it.isNotBlank() }
+        val results = coroutineScope {
+            tasks.map { p -> async { RemoteTasks.sendAndWait(peer, p, maxMs = 300_000, agent = agent) } }.awaitAll()
+        }
+        return buildString {
+            append("Phone: ").append(peer.label).append(" · ").append(tasks.size).append(" agents")
+            results.forEachIndexed { i, t ->
+                append("\n\n## Task ").append(i + 1).append(" — ").append(t.status)
+                append("\n")
+                val body = if (t.output.isNotBlank()) t.output.trim() else t.error.ifBlank { "(no output)" }
+                append(body.take(12000))
+                if (body.length > 12000) append("\n… (truncated)")
+                append("\n— id: ").append(t.id)
+                if (t.error.isNotBlank() && t.output.isNotBlank()) append(" | error: ").append(t.error.trim())
+            }
         }
     }
 
@@ -407,8 +443,9 @@ object PhoneBridge {
         if (k.isEmpty()) return peers.first()
         return peers.firstOrNull { it.id.equals(k, true) }
             ?: peers.firstOrNull { it.name.equals(k, true) }
-            ?: peers.firstOrNull { it.name.contains(k, true) || it.url.contains(k, true) }
-            ?: error("No paired phone matches \"$k\". Paired: " + peers.joinToString(", ") { it.name })
+            ?: peers.firstOrNull { it.codename.equals(k, true) }
+            ?: peers.firstOrNull { it.name.contains(k, true) || it.codename.contains(k, true) || it.url.contains(k, true) }
+            ?: error("No paired phone matches \"$k\". Paired: " + peers.joinToString(", ") { it.label })
     }
 
     private fun describeRemoteTask(t: RemoteTask): String = buildString {

@@ -81,6 +81,14 @@ You can use them from any chat with the phone tools:
 The task runs on the other phone in a new chat titled "📱 from <sender>" with the Jailbreak agent and its own
 default model. Say which phone you sent it to and, when it finishes, give the user the answer. Long tasks keep
 running on the other phone; tell the user they can watch them in Remote tasks.
+
+## Remote teams
+
+With paired phones, `phone_remote_agents` runs up to 5 tasks in parallel on one paired phone (each in its own
+chat there, optional `agent` name, answers all come back). The orchestrator stays on this phone: the one where
+the user sent the prompt. For a big job that divides well, split it into a local team of subagents plus up to
+5 remote tasks per paired phone and run them in parallel, then combine the results into one answer. Check
+`remote_devices` for phones and their codenames. Offer this split when it fits the work; do not use it needlessly.
 """.trim()
 
     /** Always in AGENTS.md: how to hand the user a file and where their attachments are. */

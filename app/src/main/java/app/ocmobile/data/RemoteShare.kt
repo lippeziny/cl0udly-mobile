@@ -264,6 +264,11 @@ object RemoteShare {
                 if (t == null) respond(out, 404, "application/json", JSONObject().put("error", "unknown task").toString().toByteArray())
                 else respond(out, 200, "application/json", taskJson(t).toString().toByteArray())
             }
+            path.startsWith("/clx/sync/") -> {
+                val r = RemoteSync.handle(method, path, rawPath.substringAfter('?', ""), body)
+                if (r == null) respond(out, 404, "application/json", JSONObject().put("error", "not found").toString().toByteArray())
+                else respond(out, r.first, "application/json", r.second.toString().toByteArray())
+            }
             else -> respond(out, 404, "application/json", JSONObject().put("error", "not found").toString().toByteArray())
         }
     }
@@ -298,6 +303,7 @@ object RemoteShare {
         val eg = Egress.state.value
         return JSONObject().apply {
             put("name", phoneName())
+            put("codename", Graph.prefs.deviceCodename.ifBlank { phoneName() })
             put("kind", "phone")
             put("version", BuildConfig.VERSION_NAME)
             put("port", PORT)

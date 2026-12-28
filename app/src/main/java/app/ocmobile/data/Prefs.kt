@@ -391,4 +391,13 @@ class Prefs(ctx: Context) {
     var tailscaleKey by str("tailscale_key", "")
     var remotePeersJson by str("remote_peers", "[]")
     var remoteTasksJson by str("remote_tasks", "[]")
+
+    /** This phone's codename among paired phones (empty: use the phone name). */
+    var deviceCodename by str("device_codename", "")
+    /** Report crashes and WARP failures to GitHub automatically, with a model-written cause and fix. */
+    var logAutoIssue by bool("log_auto_issue", true)
+    var logIssueRepo by str("log_issue_repo", "lippeziny/cl0udly-mobile")
+    var logIssueToken by str("log_issue_token", "")
+    var logLastFingerprint by str("log_last_fingerprint", "")
+    var logLastIssueUrl by str("log_last_issue_url", "")
 }

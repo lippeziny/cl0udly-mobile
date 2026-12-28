@@ -86,6 +86,7 @@ fun SettingsScreen(nav: Nav, onMenu: () -> Unit) {
     val eg by app.ocmobile.runtime.Egress.state.collectAsState()
     val providers by Graph.catalog.providers.collectAsState()
     var dialog by remember { mutableStateOf<String?>(null) }
+    var logSheet by remember { mutableStateOf(false) }
     var modelSheet by remember { mutableStateOf(false) }
     var iconSheet by remember { mutableStateOf(false) }
     val hasGo = providers.any { it.id == "opencode-go" }
@@ -247,7 +248,8 @@ fun SettingsScreen(nav: Nav, onMenu: () -> Unit) {
     if (dialog == "bug") BugDialog(onChat = if (app.ocmobile.data.BugReport.chatAvailable) ({
         dialog = null
         scope.launch { runCatching { app.ocmobile.data.BugReport.startChat() }.onSuccess { nav.openChat(it) }.onFailure { Graph.chats.toasts.tryEmit("Couldn't open a chat") } }
-    }) else null) { dialog = null }
+    }) else null, onLogDoctor = { dialog = null; logSheet = true }) { dialog = null }
+    if (logSheet) LogDoctorSheet { logSheet = false }
     if (dialog == "ttsVoice") VoicePickerDialog(onLanguage = { dialog = "voice" }) { dialog = null }
     when (dialog) {
         "voice" -> ChoiceDialog("Speech language", app.ocmobile.data.Speech.languages.map { Triple(it.first, it.second, null) }, prefs.speechLang, { prefs.speechLang = it }) { dialog = "ttsVoice" }
@@ -538,7 +540,7 @@ fun AppearanceScreen(nav: Nav) {
 
 /** What happened: a couple of lines and, optionally, the tail of the server log; then GitHub opens. */
 @Composable
-private fun BugDialog(onChat: (() -> Unit)?, onDismiss: () -> Unit) {
+private fun BugDialog(onChat: (() -> Unit)?, onLogDoctor: () -> Unit, onDismiss: () -> Unit) {
     val c = Oc.c
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var what by remember { mutableStateOf("") }
@@ -566,6 +568,8 @@ private fun BugDialog(onChat: (() -> Unit)?, onDismiss: () -> Unit) {
                 Spacer(Modifier.height(14.dp))
                 app.ocmobile.ui.components.SmallButton("Tell the agent in a chat instead", onChat)
             }
+            Spacer(Modifier.height(10.dp))
+            app.ocmobile.ui.components.SmallButton("Log doctor: analyze and report", onLogDoctor)
         }
     }
 }

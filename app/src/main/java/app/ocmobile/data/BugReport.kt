@@ -19,14 +19,15 @@ object BugReport {
     // GitHub cuts links that are too long; the log is shortened so everything fits
     private const val MAX_URL = 7000
 
+    fun deviceInfo(): String = listOf(
+        "App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        "Phone: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+        "Interface: ${Graph.prefs.edition}",
+        "Server: ${if (Graph.devices.isRemote) "remote" else stateName(Graph.runtime.state.value)}",
+    ).joinToString("\n")
+
     fun body(what: String, withLog: Boolean): String {
-        val rt = Graph.runtime.state.value
-        val info = listOf(
-            "App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-            "Phone: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-            "Interface: ${Graph.prefs.edition}",
-            "Server: ${if (Graph.devices.isRemote) "remote" else stateName(rt)}",
-        ).joinToString("\n")
+        val info = deviceInfo()
         val sb = StringBuilder()
         sb.append("**What happened**\n\n").append(what.trim().ifBlank { "(describe what you did and what went wrong)" }).append("\n\n")
         sb.append("**Device**\n\n```\n").append(info).append("\n```\n")
@@ -94,6 +95,14 @@ object BugReport {
             keyLike.replace(s, "***")
         }
     }
+
+    fun cleanLines(lines: List<String>): List<String> = clean(lines)
+
+    fun lastCrashLines(): List<String>? = lastCrash()
+
+    fun crashText(): String? = lastCrash()?.joinToString("\n")
+
+    fun logTail(n: Int = 120): List<String> = clean(Graph.runtime.log.value.takeLast(n))
 
     fun open(ctx: Context, title: String, what: String, withLog: Boolean) = openIssue(ctx, title, body(what, withLog))
 

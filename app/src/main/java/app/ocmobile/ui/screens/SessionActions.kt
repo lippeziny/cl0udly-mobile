@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +40,12 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import app.ocmobile.Graph
 import app.ocmobile.api.Session
+import app.ocmobile.data.CHAT_DIR
+import app.ocmobile.data.PairedPhones
+import app.ocmobile.data.RemoteChats
+import app.ocmobile.ui.NavMemory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import app.ocmobile.ui.components.Ico
 import app.ocmobile.ui.components.OcDialog
 import app.ocmobile.ui.components.OcTextField
@@ -62,6 +69,7 @@ fun SessionActionsMenu(s: Session, open: Boolean, onDismiss: () -> Unit) {
     var delete by remember { mutableStateOf(false) }
     val dir = s.directory.ifBlank { null }
     val c = Oc.c
+    val peers by PairedPhones.peers.collectAsState()
 
     if (rename) {
         var t by remember { mutableStateOf(s.title) }
@@ -108,6 +116,20 @@ fun SessionActionsMenu(s: Session, open: Boolean, onDismiss: () -> Unit) {
                 scope.launch { runCatching { Graph.api.archiveSession(s.id, dir) }; Graph.chats.refreshSessions() }
                 onDismiss()
             }
+            peers.forEach { peer ->
+                MenuItem(Ic.Phone, "Continue on ${peer.label}") {
+                    onDismiss()
+                    scope.launch {
+                        runCatching {
+                            val context = handoffContext(s)
+                            val prompt = "Continue this conversation from where it stopped."
+                            val sender = Graph.prefs.deviceCodename.ifBlank { Graph.prefs.userName.ifBlank { "Phone" } }
+                            RemoteChats.handoff(peer, s.displayTitle, context, prompt, sender)
+                        }.onSuccess { NavMemory.nav.openRemote(peer.id, it) }
+                            .onFailure { Graph.chats.toasts.tryEmit(it.message ?: "Couldn't continue on ${peer.label}") }
+                    }
+                }
+            }
             MenuItem(Ic.Trash, "Delete", c.danger) { delete = true }
         }
     }
@@ -120,4 +142,22 @@ private fun MenuItem(icon: ImageVector, label: String, tint: Color = Oc.c.text, 
         Spacer(Modifier.width(18.dp))
         Txt(label, size = 18.sp, color = tint)
     }
+}
+
+private suspend fun handoffContext(s: Session): String = withContext(Dispatchers.IO) {
+    val local = app.ocmobile.api.OpenCodeApi(Graph.prefs, "http://127.0.0.1:${Graph.prefs.serverPort}", Graph.prefs.serverPassword)
+    val dir = s.directory.ifBlank { CHAT_DIR }
+    val messages = runCatching { local.messages(s.id, dir, 60) }.getOrDefault(emptyList()).takeLast(40)
+    val lines = messages.mapNotNull { m ->
+        val text = m.parts.filter { it.type == "text" }.map { it.text }.filter { it.isNotBlank() }.joinToString("\n").trim()
+        if (text.isBlank()) null else (if (m.info.isUser) "User: " else "Assistant: ") + text.take(1500)
+    }
+    val kept = ArrayDeque<String>()
+    var total = 0
+    for (line in lines.asReversed()) {
+        if (total + line.length > 14000) break
+        kept.addFirst(line)
+        total += line.length + 2
+    }
+    kept.joinToString("\n\n")
 }

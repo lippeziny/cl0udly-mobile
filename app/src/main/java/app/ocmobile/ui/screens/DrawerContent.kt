@@ -41,6 +41,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.ocmobile.Graph
+import app.ocmobile.data.PairedPhones
+import app.ocmobile.data.RemoteChats
 import app.ocmobile.ui.components.tap
 import app.ocmobile.api.Session
 import app.ocmobile.ui.Nav
@@ -52,6 +54,7 @@ import app.ocmobile.ui.components.Pill
 import app.ocmobile.ui.components.Txt
 import app.ocmobile.ui.theme.Ic
 import app.ocmobile.ui.theme.Oc
+import kotlinx.coroutines.launch
 import coil3.compose.AsyncImage
 import java.io.File
 
@@ -64,6 +67,14 @@ fun DrawerContent(nav: Nav, shown: Boolean = true, close: () -> Unit) {
     val pinnedIds = Graph.prefs.pinnedSet()
     val pinned = if (Graph.prefs.drawerPinned) sessions.filter { it.id in pinnedIds } else emptyList()
     val prefs = Graph.prefs
+    val peers by PairedPhones.peers.collectAsState()
+    var tab by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf("") }
+    val remoteAll by RemoteChats.sessions.collectAsState()
+    val reach by RemoteChats.reachable.collectAsState()
+    val activePeer = peers.firstOrNull { it.id == tab }
+    val tabKey = activePeer?.id ?: ""
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    androidx.compose.runtime.LaunchedEffect(peers.size) { if (peers.isNotEmpty()) RemoteChats.ensureStarted() }
     val showPinned = prefs.drawerPinned
     // "Show more" adds 20 at a time, for as long as the menu stays open
     var more by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(0) }
@@ -80,6 +91,7 @@ fun DrawerContent(nav: Nav, shown: Boolean = true, close: () -> Unit) {
         androidx.compose.runtime.key(prefs.group()) {
         LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 112.dp + navBar)) {
             if (prefs.drawerHeader) item { DrawerHeader { go(it) } }
+            item { RemoteTabRow(tabKey) { id -> tab = id; if (id.isNotEmpty()) scope.launch { runCatching { RemoteChats.refresh() } } } }
             item {
                 // the same sections in every look: a look changes how the app looks, never what it can do
                 // the sections, in the order and with the ones picked in Settings → Side menu
@@ -87,6 +99,7 @@ fun DrawerContent(nav: Nav, shown: Boolean = true, close: () -> Unit) {
                 Column(Modifier.padding(top = 8.dp)) { navs.forEach { (l, ic, r) -> NavItem(l, ic) { go(r) } } }
                 if (navs.isNotEmpty()) Box(Modifier.padding(horizontal = 20.dp, vertical = 14.dp).fillMaxWidth().height(1.dp).background(c.border))
             }
+            if (tabKey.isEmpty()) {
             if (pinned.isNotEmpty()) {
                 item { Txt("Pinned", Modifier.padding(start = 24.dp, top = 6.dp, bottom = 6.dp), size = if (cloudLook) 13.sp else 16.sp, color = c.textDim) }
                 items(pinned, key = { "p" + it.id }) {  Box(Modifier.animateItem(fadeInSpec = tween(Mo.SMALL, easing = Mo.Out), placementSpec = tween(Mo.MEDIUM, easing = Mo.Out), fadeOutSpec = tween(Mo.TAP, easing = Mo.Out))) {SessionRow(it, statuses[it.id], nav, close) }}
@@ -109,6 +122,16 @@ fun DrawerContent(nav: Nav, shown: Boolean = true, close: () -> Unit) {
                     Txt("Show more", Modifier.padding(horizontal = 10.dp).fillMaxWidth().clip(Oc.round(12.dp)).tap(scale = 1f) { more += 20 }.padding(horizontal = 14.dp, vertical = 15.dp), size = 16.sp, color = c.textDim)
                 }
             if (loaded && recent.isEmpty() && pinned.isEmpty()) item { Txt("No sessions yet", Modifier.padding(start = 24.dp, top = 8.dp), size = 16.sp, color = c.textDim) }
+            } else {
+                val remote = remoteAll.filter { it.peerId == tabKey }
+                item { Txt(activePeer?.label ?: "Phone", Modifier.padding(start = 24.dp, top = 14.dp, bottom = 6.dp), size = 16.sp, color = c.textDim) }
+                if (remote.isEmpty()) item {
+                    Txt(if (reach[tabKey] == false) "Phone offline" else "No chats on ${activePeer?.label ?: "that phone"} yet", Modifier.padding(start = 24.dp, top = 8.dp), size = 16.sp, color = if (reach[tabKey] == false) c.danger else c.textDim)
+                }
+                items(remote, key = { "remote-" + it.peerId + "-" + it.id }) { s ->
+                    RemoteSessionRow(s, reach[s.peerId]) { close(); nav.openRemote(s.peerId, s.id) }
+                }
+            }
         }
         }
         Row(

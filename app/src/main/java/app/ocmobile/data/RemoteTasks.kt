@@ -144,7 +144,7 @@ object RemoteTasks {
     }
 
     /** Sends [prompt] to [peer], returning the local task immediately; polling continues in the background. */
-    suspend fun send(peer: Peer, prompt: String): RemoteTask {
+    suspend fun send(peer: Peer, prompt: String, agent: String? = null, directory: String? = null): RemoteTask {
         val localId = "r" + System.currentTimeMillis().toString(36) + UUID.randomUUID().toString().take(6)
         val created = RemoteTask(id = localId, peerId = peer.id, peerName = peer.name, prompt = prompt)
         _tasks.value = listOf(created) + _tasks.value
@@ -154,6 +154,8 @@ object RemoteTasks {
                 put("id", localId)
                 put("prompt", prompt)
                 put("sender", localName())
+                if (!agent.isNullOrBlank()) put("agent", agent)
+                if (!directory.isNullOrBlank()) put("directory", directory)
             }
             val res = withContext(Dispatchers.IO) { http("POST", peer.url.trimEnd('/') + "/clx/task", peer.token, body, timeoutMs = 20_000) }
             val remoteId = res.optString("id").ifBlank { localId }
@@ -208,8 +210,8 @@ object RemoteTasks {
     }
 
     /** Sends and waits up to [maxMs] for the answer (the agent tool's default). */
-    suspend fun sendAndWait(peer: Peer, prompt: String, maxMs: Long = 90_000): RemoteTask {
-        val t = send(peer, prompt)
+    suspend fun sendAndWait(peer: Peer, prompt: String, maxMs: Long = 90_000, agent: String? = null, directory: String? = null): RemoteTask {
+        val t = send(peer, prompt, agent, directory)
         if (t.status == "done" || t.status == "error") return t
         withTimeoutOrNull(maxMs) {
             _tasks.first { list -> list.firstOrNull { it.id == t.id }?.let { it.status == "done" || it.status == "error" } == true }

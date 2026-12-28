@@ -5,6 +5,8 @@ import androidx.compose.runtime.mutableStateListOf
 sealed interface Route {
     data object Home : Route
     data class Chat(val id: String) : Route
+    /** A chat that lives on a paired phone. */
+    data class RemoteChat(val peerId: String, val sessionId: String) : Route
     data object NewCode : Route
     data object Memory : Route
     data object Edition : Route
@@ -83,6 +85,8 @@ class Nav {
     fun openChat(id: String) { direction = 1; stack.clear(); stack.add(Route.Home); stack.add(Route.Chat(id)); NavMemory.save(stack) }
     /** A switch without sliding: after the send animation the screen just "changes" to the chat. */
     fun openChatInstant(id: String) { direction = 2; stack.clear(); stack.add(Route.Home); stack.add(Route.Chat(id)); NavMemory.save(stack) }
+    /** Open a chat that lives on a paired phone: Home → remote chat. */
+    fun openRemote(peerId: String, sessionId: String) { direction = 1; stack.clear(); stack.add(Route.Home); stack.add(Route.RemoteChat(peerId, sessionId)); NavMemory.save(stack) }
 }
 
 /**

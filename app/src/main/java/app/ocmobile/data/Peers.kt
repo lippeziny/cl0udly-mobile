@@ -19,7 +19,10 @@ data class Peer(
     val url: String,
     val token: String,
     val lastSeen: Long = 0L,
-)
+    val codename: String = "",
+) {
+    val label: String get() = codename.ifBlank { name }
+}
 
 /** `cl0udly://pair?url=<address>&token=<secret>&name=<phone>&kind=phone` */
 data class PairOffer(val name: String, val url: String, val token: String)
@@ -40,6 +43,7 @@ object PairedPhones {
                     url = o.optString("url"),
                     token = o.optString("token"),
                     lastSeen = o.optLong("lastSeen", 0L),
+                    codename = o.optString("codename").ifBlank { "" },
                 )
             }.filter { it.url.isNotBlank() && it.token.isNotBlank() }
         }.getOrDefault(emptyList())
@@ -50,7 +54,7 @@ object PairedPhones {
         val arr = JSONArray()
         _peers.value.forEach { p ->
             arr.put(JSONObject().apply {
-                put("id", p.id); put("name", p.name); put("url", p.url); put("token", p.token); put("lastSeen", p.lastSeen)
+                put("id", p.id); put("name", p.name); put("url", p.url); put("token", p.token); put("lastSeen", p.lastSeen); put("codename", p.codename)
             })
         }
         Graph.prefs.remotePeersJson = arr.toString()
@@ -66,10 +70,17 @@ object PairedPhones {
             url = cleanUrl,
             token = token.trim(),
             lastSeen = now,
+            codename = existing?.codename.orEmpty(),
         )
         _peers.value = _peers.value.filterNot { it.id == p.id || it.url == p.url } + p
         save()
         return p
+    }
+
+    fun setCodename(id: String, codename: String) {
+        val clean = codename.trim().take(32)
+        _peers.value = _peers.value.map { if (it.id == id) it.copy(codename = clean) else it }
+        save()
     }
 
     fun remove(id: String) {

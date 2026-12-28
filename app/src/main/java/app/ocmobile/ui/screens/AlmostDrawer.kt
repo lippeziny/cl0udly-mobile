@@ -47,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.ocmobile.Graph
 import app.ocmobile.api.Session
+import app.ocmobile.data.PairedPhones
+import app.ocmobile.data.RemoteChats
 import app.ocmobile.data.ChatKind
 import app.ocmobile.ui.Nav
 import app.ocmobile.ui.Route
@@ -57,6 +59,7 @@ import app.ocmobile.ui.components.WorkDot
 import app.ocmobile.ui.components.tap
 import app.ocmobile.ui.theme.Ic
 import app.ocmobile.ui.theme.Oc
+import kotlinx.coroutines.launch
 import app.ocmobile.ui.theme.rememberMotionEnabled
 
 /**
@@ -68,6 +71,14 @@ import app.ocmobile.ui.theme.rememberMotionEnabled
 fun AlmostDrawer(nav: Nav, shown: Boolean, close: () -> Unit) {
     val c = Oc.c
     val prefs = Graph.prefs
+    val peers by PairedPhones.peers.collectAsState()
+    var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
+    val remoteAll by RemoteChats.sessions.collectAsState()
+    val reach by RemoteChats.reachable.collectAsState()
+    val activePeer = peers.firstOrNull { it.id == tab }
+    val tabKey = activePeer?.id ?: ""
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    androidx.compose.runtime.LaunchedEffect(peers.size) { if (peers.isNotEmpty()) RemoteChats.ensureStarted() }
     val sessions = Graph.chats.chatsOnly(Graph.chats.sessions.collectAsState().value)
     val statuses by Graph.chats.statuses.collectAsState()
     val loaded = Graph.chats.loaded.collectAsState().value
@@ -103,6 +114,8 @@ fun AlmostDrawer(nav: Nav, shown: Boolean, close: () -> Unit) {
                     }
                     if (sections.isNotEmpty()) Spacer(Modifier.height(10.dp))
                 }
+                item { RemoteTabRow(tabKey, Modifier.rise(after, shown)) { id -> tab = id; if (id.isNotEmpty()) scope.launch { runCatching { RemoteChats.refresh() } } } }
+                if (tabKey.isEmpty()) {
                 if (pinned.isNotEmpty()) {
                     // folds away with its arrow, as in Claude
                     item {
@@ -135,6 +148,16 @@ fun AlmostDrawer(nav: Nav, shown: Boolean, close: () -> Unit) {
                     Txt("Show more", Modifier.padding(horizontal = 12.dp).fillMaxWidth().clip(Oc.round(12.dp)).tap(scale = 1f) { more += 20 }.padding(horizontal = 14.dp, vertical = 15.dp), size = 16.sp, color = c.textDim)
                 }
                 if (loaded && recent.isEmpty() && pinned.isEmpty()) item { Txt("No chats yet", Modifier.padding(start = 24.dp, top = 6.dp), size = 15.sp, color = c.textDim) }
+                } else {
+                    val remote = remoteAll.filter { it.peerId == tabKey }
+                    item { Label(activePeer?.label ?: "Phone", Modifier.rise(after, shown)) }
+                    if (remote.isEmpty()) item {
+                        Txt(if (reach[tabKey] == false) "Phone offline" else "No chats on ${activePeer?.label ?: "that phone"} yet", Modifier.padding(start = 24.dp, top = 6.dp), size = 15.sp, color = if (reach[tabKey] == false) c.danger else c.textDim)
+                    }
+                    itemsIndexed(remote, key = { _, it -> "remote-" + it.peerId + "-" + it.id }) { k, it ->
+                        RemoteSessionRow(it, reach[it.peerId], Modifier.rise(after + 1 + k, shown)) { nav.openRemote(it.peerId, it.id); closeAfterSwap(close) }
+                    }
+                }
             }
         }
 
