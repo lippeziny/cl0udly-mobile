@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.18](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.17...v0.0.18) (2026-12-28)
+
+
+### Features
+
+* **egress:** helpers on a separate exit IP (second WARP slot + lane_agents) ([084b32d](https://github.com/lippeziny/cl0udly-mobile/commit/084b32dee783c90a3ba3fbade23b86da5e2effe3))
+
 ## [0.0.17](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.16...v0.0.17) (2026-12-28)
 
 
