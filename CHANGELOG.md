@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.15](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.14...v0.0.15) (2026-12-28)
+
+
+### Bug Fixes
+
+* **egress:** call EgressLimit.loadFromPrefs without shadowed app receiver ([41733ca](https://github.com/lippeziny/cl0udly-mobile/commit/41733cac4f91c44eed9bd548b218bf4ffaa7a8d7))
+* **egress:** compile ring and limit tracker, persist timer, key burns and same-IP check on /64 ([fc4cb59](https://github.com/lippeziny/cl0udly-mobile/commit/fc4cb5947c74b5ce29f14c8c5920588395f00ab5))
+
 ## [0.0.14](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.13...v0.0.14) (2026-12-27)
 
 
