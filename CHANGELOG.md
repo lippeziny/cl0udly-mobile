@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.19](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.18...v0.0.19) (2026-12-28)
+
+
+### Features
+
+* **egress:** different exit IP per chat (chat lanes: dedicated WARP slot + opencode server each) ([b467b02](https://github.com/lippeziny/cl0udly-mobile/commit/b467b025eb69d31f430ccb133e8d3ec2f3125a8e))
+
 ## [0.0.18](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.17...v0.0.18) (2026-12-28)
 
 
