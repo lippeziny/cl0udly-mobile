@@ -262,8 +262,16 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
     if (addDevice) AddDeviceSheet { addDevice = false }
     if (tsSheet) TailscaleSheet { tsSheet = false }
     if (memorySheet) MemoryShareSheet { memorySheet = false }
-    if (renameDevice) CodenameSheet("This phone", Graph.prefs.deviceCodename, "Other paired phones show this name for this device.") { Graph.prefs.deviceCodename = it.trim().take(32); renameDevice = false } { renameDevice = false }
-    peerRename?.let { p -> CodenameSheet(p.name, p.codename, "Shown on this phone for this paired phone.") { PairedPhones.setCodename(p.id, it.trim().take(32)); peerRename = null } { peerRename = null } }
+    if (renameDevice) CodenameSheet(
+        "This phone", Graph.prefs.deviceCodename, "Other paired phones show this name for this device.",
+        onSave = { Graph.prefs.deviceCodename = it.trim().take(32); renameDevice = false },
+        onDismiss = { renameDevice = false },
+    )
+    peerRename?.let { p -> CodenameSheet(
+        p.name, p.codename, "Shown on this phone for this paired phone.",
+        onSave = { PairedPhones.setCodename(p.id, it.trim().take(32)); peerRename = null },
+        onDismiss = { peerRename = null },
+    ) }
     deviceMenu?.let { d ->
         OcSheet({ deviceMenu = null }, d.name) {
             Column(Modifier.padding(bottom = 16.dp)) {
