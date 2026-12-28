@@ -160,7 +160,7 @@ private fun TaskSheet(task: ScheduledTask?, peer: Peer?, peers: List<Peer>, onDi
             OcTextField(title, { title = it }, placeholder = "Name")
             OcTextField(prompt, { prompt = it }, placeholder = "What should OpenCode do?", singleLine = false, minLines = 3)
             if (peers.isNotEmpty()) {
-                Txt("Runs on", size = 14.sp, color = c.textDim)
+                Txt("Runs on", size = 14.sp, color = Oc.c.textDim)
                 Segmented(listOf("" to "This phone") + peers.map { it.id to it.label }, target, { target = it }, Modifier.fillMaxWidth())
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

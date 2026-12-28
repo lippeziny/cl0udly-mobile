@@ -504,8 +504,9 @@ object PhoneBridge {
 private suspend fun scheduleTask(a: JsonObject): String {
         val prompt = a.s("prompt")?.trim().orEmpty()
         if (prompt.isEmpty()) error("prompt is required")
+        val peer = resolvePeerDevice(a.s("device"))
         val id = a.s("id")?.trim().orEmpty()
-        val existing = if (id.isNotEmpty()) Scheduler.tasks.value.firstOrNull { it.id == id } ?: error("No scheduled task with id $id") else null
+        val existing = if (id.isNotEmpty()) (if (peer == null) Scheduler.tasks.value else RemoteChats.schedules(peer)).firstOrNull { it.id == id } ?: error("No scheduled task with id $id") else null
 
         val repeat = (a.s("repeat") ?: existing?.repeat ?: "once").lowercase().let {
             if (it !in setOf("once", "daily", "weekly")) error("repeat must be once, daily or weekly") else it
