@@ -98,6 +98,17 @@ case "$cmd" in
     ipb_helper_stop
     exit 0
     ;;
+  lane-up)
+    # Lane de chat: um slot WARP dedicado (c1, c2) com IP proprio. $3=nome da lane, $4..=IPs a evitar.
+    PROXY_URL=""
+    name="${3:-}"
+    if [ "$EGRESS" = WARP ] && [ -n "$name" ] && shift 3 && ipb_lane_start "$name" "$@"; then rc=0; else rc=1; fi
+    exit "$rc"
+    ;;
+  lane-stop)
+    ipb_lane_stop "${3:-}"
+    exit $?
+    ;;
   burn)
     arg="${2:-}"
     k=$(ipb_ip_key "$arg" 2>/dev/null || true)

@@ -74,10 +74,23 @@ object Egress {
         val helperIp: String = "",
         val helperLoc: String = "",
         val helperBackend: String = "",
+        /** Chat lanes: chat 1..CHAT_LANES get their own exit IP (own WARP slot), chat 0 = the main route. */
+        val lanes: List<Lane> = emptyList(),
+    )
+
+    /** One chat lane: its WARP slot's local port and exit IP. */
+    data class Lane(
+        val index: Int,
+        val port: Int = 0,
+        val ip: String = "",
+        val loc: String = "",
+        val ready: Boolean = false,
     )
 
     /** How many fresh exit IPs to try before giving up (same idea as ROTATE_TRIES_MAX in opencode-infinite). */
     const val MAX_TRIES = 4
+    /** Extra exit IPs for chats (lane 0 is the main route): each is a dedicated WARP slot. */
+    const val CHAT_LANES = 2
     const val FRONT_PORT = 41000
     /** Front for the helpers lane (agents/subagents): same idea, exit IP from the idle WARP slot. */
     const val HELPER_FRONT_PORT = 41001
@@ -288,9 +301,10 @@ object Egress {
             }
         }
         if (before.preset != preset) {
+            if (before.preset == "warp" || before.lanes.isNotEmpty()) { LaneServers.stopAll(); stopLanesLocked() }
             stopBackendsLocked()
             clearCache()
-            _state.update { it.copy(preset = preset, ip = "", warp = "", loc = "", backend = "", clean = null) }
+            _state.update { it.copy(preset = preset, ip = "", warp = "", loc = "", backend = "", clean = null, lanes = if (preset == "warp") it.lanes else emptyList()) }
         }
         if (!prepareGuest()) {
             val msg = if (!Graph.paths.rootfsReady) "Install the Ubuntu environment first" else "Could not install the egress engine"
@@ -459,6 +473,95 @@ object Egress {
         }
     }
 
+    // ---------- chat lanes: one exit IP per chat ----------
+
+    /** Turns per-chat exit IPs on or off (Settings → New IP). On: brings every WARP lane up; off: stops them. */
+    suspend fun setSplitChats(on: Boolean) {
+        Graph.prefs.egressPerChat = on
+        if (!on) {
+            LaneServers.stopAll()
+            mutex.withLock { withContext(Dispatchers.IO) { stopLanesLocked() } }
+            return
+        }
+        if (Graph.prefs.egressPreset == "off") return
+        runCatching { ensureReady() }
+        if (Graph.prefs.egressPreset == "warp") for (i in 1..CHAT_LANES) runCatching { ensureLane(i) }
+    }
+
+    /** Lane [index] (1..CHAT_LANES): its dedicated WARP slot up with an exit IP other than the main route and the other lanes. */
+    suspend fun ensureLane(index: Int): Boolean = mutex.withLock {
+        withContext(Dispatchers.IO) { ensureLaneLocked(index) }
+    }
+
+    /** Swaps one lane's exit IP (a chat of that lane hit a free-model limit): new endpoint, same port, same server. */
+    suspend fun rotateLane(index: Int, chat: String = ""): Boolean = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (Graph.prefs.egressPreset != "warp" || index !in 1..CHAT_LANES) return@withContext false
+            val old = _state.value.lanes.firstOrNull { it.index == index }
+            val oldKey = old?.ip?.takeIf { it.isNotBlank() }?.let { ipKey(it) }
+            repeat(2) {
+                setLane(Lane(index, old?.port ?: 0))
+                if (!ensureLaneLocked(index)) return@withContext false
+                val now = _state.value.lanes.firstOrNull { it.index == index }
+                if (now == null || !now.ready) return@withContext false
+                if (oldKey == null || ipKey(now.ip) != oldKey) {
+                    addLog("lane $index: new exit ${now.ip} ${now.loc}".trim())
+                    return@withContext true
+                }
+                addLog("lane $index: exit is still on $oldKey, trying another")
+            }
+            false
+        }
+    }
+
+    /** Env for the lane's opencode server: its provider traffic (and its tools) leave through the lane's own port. */
+    fun laneEnv(index: Int): Map<String, String> {
+        if (Graph.prefs.egressPreset != "warp") return emptyMap()
+        val l = _state.value.lanes.firstOrNull { it.index == index && it.ready && it.port > 0 } ?: return emptyMap()
+        return proxyEnv(l.port)
+    }
+
+    fun lane(index: Int): Lane? = _state.value.lanes.firstOrNull { it.index == index }
+
+    private fun ensureLaneLocked(index: Int): Boolean {
+        if (Graph.prefs.egressPreset != "warp" || index !in 1..CHAT_LANES) return false
+        val cur = _state.value.lanes.firstOrNull { it.index == index }
+        if (cur?.ready == true && cur.port > 0 && lanePortOpen(cur.port)) return true
+        val others = _state.value.lanes.filter { it.index != index && it.ready && it.ip.isNotBlank() }.map { it.ip }
+        val cmd = "bash $WRAPPER lane-up warp c$index" + if (others.isEmpty()) "" else " " + others.joinToString(" ")
+        val (rc, out) = guestRun(cmd, 150_000)
+        val ip = out.lines().lastOrNull { it.startsWith("LANE_IP=") }?.substringAfter("=")?.trim().orEmpty()
+        val loc = out.lines().lastOrNull { it.startsWith("LANE_LOC=") }?.substringAfter("=")?.trim().orEmpty()
+        val url = out.lines().lastOrNull { it.startsWith("PROXY_URL=") }?.substringAfter("=")?.trim().orEmpty()
+        val port = parseProxyUrl(url)?.second ?: cur?.port ?: 0
+        val ok = rc == 0 && ip.isNotBlank() && port > 0
+        setLane(Lane(index, port, if (ok) ip else "", if (ok) loc else "", ok))
+        addLog(if (ok) "lane $index: exit $ip $loc".trim() else "lane $index: could not come up")
+        return ok
+    }
+
+    private fun stopLanesLocked() {
+        for (i in 1..CHAT_LANES) laneStopLocked(i)
+    }
+
+    private fun laneStopLocked(index: Int) {
+        if (index !in 1..CHAT_LANES) return
+        val had = _state.value.lanes.any { it.index == index && (it.ready || it.port > 0) }
+        if (had && holderAlive()) runCatching { guestRun("bash $WRAPPER lane-stop warp c$index", 20_000) }
+        setLane(Lane(index, 0))
+    }
+
+    private fun setLane(l: Lane) {
+        _state.update { st ->
+            val rest = st.lanes.filter { it.index != l.index }
+            st.copy(lanes = (rest + l).sortedBy { it.index })
+        }
+    }
+
+    private fun lanePortOpen(port: Int): Boolean = runCatching {
+        java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", port), 600); true }
+    }.getOrDefault(false)
+
     /**
      * A tiny free-model request through the local server (and so through the front proxy): a real answer means
      * the exit IP is clean, a limit answer means it is burned, anything else leaves it unknown (null).
@@ -541,6 +644,8 @@ object Egress {
     }
 
     private fun stopAllLocked() {
+        LaneServers.stopAll()
+        stopLanesLocked()
         helperStopLocked()
         stopBackendsLocked()
         stopFront()
@@ -548,7 +653,7 @@ object Egress {
         _state.update {
             it.copy(
                 preset = "off", phase = "idle", ip = "", warp = "", loc = "", backend = "", message = "", busy = false,
-                helperReady = false, helperIp = "", helperLoc = "", helperBackend = "",
+                helperReady = false, helperIp = "", helperLoc = "", helperBackend = "", lanes = emptyList(),
             )
         }
     }

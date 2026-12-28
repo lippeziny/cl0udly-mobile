@@ -1,10 +1,12 @@
 package app.ocmobile.api
 
 import app.ocmobile.Graph
+import app.ocmobile.runtime.LaneServers
 import app.ocmobile.runtime.RuntimeController
 import app.ocmobile.runtime.RuntimeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -29,12 +31,60 @@ class EventHub(private val api: OpenCodeApi, private val runtime: RuntimeControl
 
     fun start(scope: CoroutineScope) {
         scope.launch {
-            // Connect to the local server when it runs, or to the selected remote device.
-            combine(runtime.state, Graph.devices.activeId) { s, d -> if (d.isNotEmpty()) "remote:$d" else if (s is RuntimeState.Running) "local" else "" }
+            // Connect to the local server when it runs, or to the selected remote device, plus one stream per running
+            // chat-lane server (per-chat IPs): each lane holds its own sessions' events in memory.
+            combine(runtime.state, Graph.devices.activeId, LaneServers.ports) { s, d, ports ->
+                when {
+                    d.isNotEmpty() -> "R:$d"
+                    s is RuntimeState.Running -> "L:" + ports.sorted().joinToString(",")
+                    else -> ""
+                }
+            }
                 .distinctUntilChanged()
                 .collectLatest { target ->
-                    if (target.isNotEmpty()) connectLoop(local = target == "local") else connected.value = false
+                    if (target.isEmpty()) { connected.value = false; return@collectLatest }
+                    val local = target.startsWith("L:")
+                    val lanePorts = if (local) target.removePrefix("L:").split(",").mapNotNull { it.toIntOrNull() } else emptyList()
+                    coroutineScope {
+                        launch { connectLoop(local) }
+                        for (p in lanePorts) launch { laneLoop(p) }
+                    }
                 }
+        }
+    }
+
+    /** One chat-lane server's event stream; a dropped lane stream reconnects without touching the main one. */
+    private suspend fun laneLoop(port: Int) {
+        var backoff = 500L
+        while (currentCoroutineContext().isActive) {
+            try {
+                withContext(Dispatchers.IO) {
+                    val req = api.request("/global/event", base = "http://127.0.0.1:$port").header("Accept", "text/event-stream").build() // i18n-ignore
+                    val call = api.streamHttp.newCall(req)
+                    val handle = currentCoroutineContext().job.invokeOnCompletion { call.cancel() }
+                    try {
+                        call.execute().use { r ->
+                            if (!r.isSuccessful) return@withContext
+                            backoff = 500L
+                            generation.value++
+                            val src = r.body.source()
+                            val data = StringBuilder()
+                            while (true) {
+                                val line = src.readUtf8Line() ?: break
+                                if (line.isEmpty()) {
+                                    if (data.isNotEmpty()) { dispatch(data.toString()); data.setLength(0) }
+                                } else if (line.startsWith("data:")) {
+                                    data.append(line.removePrefix("data:").removePrefix(" "))
+                                }
+                            }
+                        }
+                    } finally { handle.dispose() }
+                }
+            } catch (e: Exception) {
+                if (e !is kotlinx.coroutines.CancellationException) runtime.logLine("lane $port events: ${e.javaClass.simpleName}") // i18n-ignore
+            }
+            delay(backoff)
+            backoff = (backoff * 2).coerceAtMost(8000)
         }
     }
 

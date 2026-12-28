@@ -44,7 +44,20 @@ ipb_warp_available() {
 
 ipb_port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
-ipb_slot_port() { [ "$1" = b ] && printf '%s' "$IPB_WARP_SLOT_B_PORT" || printf '%s' "$IPB_WARP_SLOT_A_PORT"; }
+ipb_slot_port() {
+  local f p
+  case "$1" in
+    b) printf '%s' "$IPB_WARP_SLOT_B_PORT" ;;
+    a) printf '%s' "$IPB_WARP_SLOT_A_PORT" ;;
+    *)
+      # slots proprios (c1, c2: uma lane de chat em cada): porta em slot_<nome>.port ou o padrao
+      f="$WG/slot_$1.port"; p=""
+      [ -f "$f" ] && p=$(tr -d '[:space:]' < "$f" 2>/dev/null)
+      if ! [[ "$p" =~ ^[0-9]+$ ]]; then case "$1" in c1) p=40021;; c2) p=40022;; *) p="";; esac; fi
+      printf '%s' "$p"
+      ;;
+  esac
+}
 ipb_slot_conf() { printf '%s' "$WG/wireproxy.$1.conf"; }
 ipb_slot_pidf() { printf '%s' "$WG/wireproxy.$1.pid"; }
 ipb_slot_log()  { printf '%s' "$WG/wireproxy.$1.log"; }
@@ -251,6 +264,12 @@ ipb_race_with_profile() {
         case "$IPB_T_WARP" in on|plus) ;; *) continue;; esac
         [ -n "$IPB_T_KEY" ] || continue
         valid[$j]=1
+        # IPs reservados (outra lane / rota principal): nunca servem de vencedor nem de fallback
+        if [ -n "${IPB_AVOID_KEYS:-}" ]; then
+          local av skip=0
+          for av in $IPB_AVOID_KEYS; do [ -n "$av" ] && [ "$IPB_T_KEY" = "$av" ] && { skip=1; break; }; done
+          [ "$skip" = 1 ] && continue
+        fi
         if [ -n "$old_key" ] && [ "$IPB_T_KEY" = "$old_key" ]; then
           if [ -z "$oldfb_key" ]; then oldfb_key=$IPB_T_KEY; oldfb_ip=$IPB_T_IP; oldfb_loc=$IPB_T_LOC; oldfb_colo=$IPB_T_COLO; oldfb_ep=${epsb[$j]}; oldfb_warp=$IPB_T_WARP; fi
           continue
@@ -600,5 +619,101 @@ ipb_helper_stop() {
   else
     ipb_slot_stop "$s"
   fi
+  return 0
+}
+
+# ---------------------------------------------------------------- lanes de chat
+# Cada conversa com o seu IP: uma lane e' um slot WARP dedicado (c1, c2), fora do par a/b da rota
+# principal, com endpoint novo que evita o IP principal e o das outras lanes.
+# Uso: ipb_lane_start <c1|c2> [ip-ou-chave-a-evitar ...]
+# Imprime LANE_NAME=, LANE_IP=, LANE_LOC=, PROXY_URL=; grava $WG/lane_<nome> (key=value).
+ipb_lane_start() {
+  local name="${1:-}"; shift || true
+  local slot="$name" port prof ownkey key ip loc ep conf tr i lock mip av avoid=""
+  case "$name" in c1|c2) ;; *) return 2 ;; esac
+  ipb_warp_paths
+  ipb_sync_port >/dev/null 2>&1 || true
+  port=$(ipb_slot_port "$name")
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$port" > "$WG/slot_$name.port"
+  lock="$WG/lane_$name.lock"
+  ipb_lock_acquire "$lock" 60 || return 1
+  prof="$WG/wgcf-profile.conf"
+  if [ ! -s "$prof" ]; then ipb_lock_release "$lock"; return 1; fi
+  ownkey=$(ipb_kv_get "$WG/lane_$name" key "" 2>/dev/null || true)
+  mip=$(ipb_current_ip "http://127.0.0.1:${PROXY_PORT:-40200}" 2>/dev/null) || mip=""
+  [ -n "$mip" ] && avoid="$avoid $(ipb_ip_key "$mip" 2>/dev/null || true)"
+  for av in c1 c2; do
+    [ "$av" = "$name" ] && continue
+    key=$(ipb_kv_get "$WG/lane_$av" key "" 2>/dev/null || true)
+    [ -n "$key" ] && avoid="$avoid $key"
+  done
+  for av in "$@"; do
+    [ -z "$av" ] && continue
+    key=$(ipb_ip_key "$av" 2>/dev/null || true)
+    avoid="$avoid ${key:-$av}"
+  done
+  ipb_cleanup_stale_race
+  if ! IPB_AVOID_KEYS="$avoid" ipb_race_with_profile "$prof" "$ownkey" 0; then
+    if ! IPB_AVOID_KEYS="$avoid" ipb_race_with_profile "$prof" "$ownkey" 1; then
+      ipb_log "lane $name: nenhum endpoint rendeu saida"
+      ipb_lock_release "$lock"
+      return 1
+    fi
+  fi
+  ip=$(ipb_kv_get "$IPB_STATE/race.result" ip "")
+  loc=$(ipb_kv_get "$IPB_STATE/race.result" loc "")
+  key=$(ipb_kv_get "$IPB_STATE/race.result" key "")
+  ep=$(ipb_kv_get "$IPB_STATE/race.result" ep "")
+  if [ -z "$ep" ] || [ ! -s "$IPB_STATE/race.winner.prof" ]; then
+    ipb_lock_release "$lock"
+    return 1
+  fi
+  ipb_slot_stop "$slot"
+  conf=$(ipb_slot_conf "$slot")
+  if ! ipb_make_conf "$IPB_STATE/race.winner.prof" "$ep" "$port" "$conf"; then
+    ipb_lock_release "$lock"
+    return 1
+  fi
+  ipb_slot_launch "$slot" || { ipb_lock_release "$lock"; return 1; }
+  tr=""
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.5
+    if ! ipb_slot_running "$slot"; then
+      grep -qa 'function not implemented' "$(ipb_slot_log "$slot")" 2>/dev/null && break
+      continue
+    fi
+    tr=$(ipb_slot_trace "$slot") || tr=""
+    printf '%s\n' "$tr" | grep -qE '^warp=(on|plus)' && break
+  done
+  if ! printf '%s\n' "$tr" | grep -qE '^warp=(on|plus)'; then
+    ipb_slot_stop "$slot"
+    ipb_log "lane $name: slot $slot nao respondeu warp=on"
+    ipb_lock_release "$lock"
+    return 1
+  fi
+  # o trace manda no IP: o endpoint pode devolver outro /64 do que a corrida viu
+  av=$(printf '%s\n' "$tr" | sed -n 's/^ip=//p' | head -n1)
+  [ -n "$av" ] && ip="$av"
+  av=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n1)
+  [ -n "$av" ] && loc="$av"
+  [ -n "$ip" ] && key=$(ipb_ip_key "$ip" 2>/dev/null || echo "$key")
+  {
+    printf 'name=%s\nport=%s\nip=%s\nloc=%s\nkey=%s\nep=%s\nat=%s\n' "$name" "$port" "$ip" "$loc" "$key" "$ep" "$(ipb_now)"
+  } > "$WG/lane_$name.tmp.$$" && mv -f "$WG/lane_$name.tmp.$$" "$WG/lane_$name"
+  ipb_log "lane $name: slot $slot ($port) ip=$ip $loc ep=$ep"
+  printf 'LANE_NAME=%s\nLANE_IP=%s\nLANE_LOC=%s\nPROXY_URL=http://127.0.0.1:%s\n' "$name" "$ip" "$loc" "$port"
+  ipb_lock_release "$lock"
+  return 0
+}
+
+# Para a lane de chat e limpa o marcador; nao toca na rota principal nem nas outras lanes.
+ipb_lane_stop() {
+  local name="${1:-}" slot="$1"
+  case "$name" in c1|c2) ;; *) return 2 ;; esac
+  ipb_warp_paths 2>/dev/null || true
+  ipb_slot_stop "$slot"
+  rm -f "$WG/lane_$name" "$WG/lane_$name.tmp."*
+  ipb_log "lane $name: parada"
   return 0
 }

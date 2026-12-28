@@ -387,6 +387,15 @@ class Prefs(ctx: Context) {
      */
     var egressSplitHelpers by bool("egress_split_helpers", false)
 
+    /**
+     * Every chat/session on its own exit IP (a lane of its own): false = all chats share the route's IP,
+     * true = each chat is assigned a lane (WARP only), persisted per session in [egressLaneMap].
+     */
+    var egressPerChat by bool("egress_per_chat", false)
+
+    /** Which lane each chat uses: JSON object {"ses_...": 1, ...}. Kept when the split is turned off. */
+    var egressLaneMap by str("egress_lane_map", "")
+
     /** Last verified exit route, so the IP survives closing and reopening the app. */
     var egressCache by str("egress_cache", "")
 

@@ -71,6 +71,24 @@ fun EgressScreen(nav: Nav) {
                     trailing = { OcSwitch(p.egressAuto) { p.egressAuto = it } },
                 )
                 SettingsRow(
+                    "Different IP for each chat",
+                    subtitle = when {
+                        p.egressPreset != "warp" -> "Needs Cloudflare WARP (it has per-chat exit slots)"
+                        p.egressPerChat && st.lanes.any { it.ready && it.ip.isNotBlank() } -> {
+                            val exits = listOfNotNull(st.ip.takeIf { it.isNotBlank() }) + st.lanes.filter { it.ready && it.ip.isNotBlank() }.map { it.ip }
+                            "Chats spread over ${exits.size} exits: " + exits.joinToString(" · ")
+                        }
+                        p.egressPerChat -> "Turning on… (starting the per-chat exits)"
+                        else -> "Off: every chat shares one exit IP"
+                    },
+                    icon = Ic.Chat,
+                    trailing = {
+                        OcSwitch(p.egressPerChat) { on ->
+                            scope.launch { runCatching { Egress.setSplitChats(on) } }
+                        }
+                    },
+                )
+                SettingsRow(
                     "Helpers on a separate IP",
                     subtitle = when {
                         p.egressPreset != "warp" -> "Needs Cloudflare WARP (it has a second exit slot)"

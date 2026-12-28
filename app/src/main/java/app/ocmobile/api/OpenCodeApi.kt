@@ -1,7 +1,9 @@
 package app.ocmobile.api
 
 import app.ocmobile.Graph
+import app.ocmobile.data.LaneRouter
 import app.ocmobile.data.Prefs
+import app.ocmobile.runtime.LaneServers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -73,8 +75,36 @@ class OpenCodeApi(
     /** SSE client: the server sends a heartbeat every 10 s, so 30 s of silence means a dropped connection and we reconnect. */
     val streamHttp: OkHttpClient = http.newBuilder().readTimeout(30, TimeUnit.SECONDS).pingInterval(20, TimeUnit.SECONDS).build()
 
-    fun request(path: String, query: Map<String, String?> = emptyMap()): Request.Builder {
-        val url = (baseUrl + path).toHttpUrl().newBuilder().apply {
+    /**
+     * Session calls go to the opencode server that owns the session's exit lane while that server runs
+     * (per-chat IPs); everything else stays on the main server. A remote device or a fixed client never reroutes.
+     */
+    private fun baseFor(path: String): String {
+        if (fixedBaseUrl != null || Graph.devices.isRemote || !path.startsWith("/session/")) return baseUrl
+        val id = path.substring(9).substringBefore('/').substringBefore('?')
+        if (!id.startsWith("ses_")) return baseUrl
+        return sessionBase(id) ?: baseUrl
+    }
+
+    private fun sessionBase(sessionId: String?): String? {
+        if (fixedBaseUrl != null || Graph.devices.isRemote || sessionId.isNullOrBlank()) return null
+        var lane = LaneRouter.laneOf(sessionId)
+        // a sub-session (team helper) lives wherever its parent chat lives
+        if (lane == 0) lane = runCatching { Graph.chats.session(sessionId)?.parentID }.getOrNull()?.takeIf { it.isNotBlank() }?.let { LaneRouter.laneOf(it) } ?: 0
+        return if (lane > 0 && LaneServers.isRunning(lane)) LaneServers.baseUrl(lane) else null
+    }
+
+    /** Base URLs of the lane servers running right now (for the session-scoped state they hold in memory). */
+    private fun laneBases(): List<String> {
+        if (fixedBaseUrl != null || Graph.devices.isRemote) return emptyList()
+        return LaneServers.runningLanes().map { LaneServers.baseUrl(it) }
+    }
+
+    /** Which lane server holds a pending permission/question (request id -> base URL). */
+    private val pendingOn = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun request(path: String, query: Map<String, String?> = emptyMap(), base: String? = null): Request.Builder {
+        val url = ((base ?: baseFor(path)) + path).toHttpUrl().newBuilder().apply {
             query.forEach { (k, v) -> if (v != null) addQueryParameter(k, v) }
         }.build()
         return Request.Builder().url(url).header("Authorization", Credentials.basic("opencode", password))
@@ -110,9 +140,10 @@ class OpenCodeApi(
         query: Map<String, String?> = emptyMap(),
         body: JsonElement? = null,
         limit: Long = 90_000,
+        base: String? = null,
     ): JsonElement? {
         val asked = System.currentTimeMillis()
-        return try { once(method, path, query, body, limit) } catch (e: ApiException) {
+        return try { once(method, path, query, body, limit, base) } catch (e: ApiException) {
             when {
                 // a mistake in OpenCode's settings, and it answers nothing else: repaired, restarted and asked again
                 e.broken != null -> if (Graph.devices.isRemote || !Graph.runtime.heal(e.broken, asked)) throw e
@@ -121,15 +152,15 @@ class OpenCodeApi(
                 e.code == 499 && method == "GET" -> runCatching { once("POST", "/instance/dispose", query.filterKeys { it == "directory" }, null, 60_000) }
                 else -> throw e
             }
-            once(method, path, query, body, limit)
+            once(method, path, query, body, limit, base)
         }
     }
 
-    private suspend fun once(method: String, path: String, query: Map<String, String?>, body: JsonElement?, limit: Long): JsonElement? {
+    private suspend fun once(method: String, path: String, query: Map<String, String?>, body: JsonElement?, limit: Long, base: String? = null): JsonElement? {
         val rb = body?.let { OcJson.encodeToString(JsonElement.serializer(), it).toRequestBody(jsonType) }
             ?: if (method == "GET" || method == "DELETE" && body == null) null else "{}".toRequestBody(jsonType)
         if (!Graph.devices.isRemote) Graph.runtime.whenUp()
-        val req = request(path, query).method(method, rb).build()
+        val req = request(path, query, base).method(method, rb).build()
         return patientHttp.newCall(req).read(limit) { r ->
             if (!r.isSuccessful) {
                 val text = r.body.string()
@@ -245,8 +276,15 @@ class OpenCodeApi(
 
     suspend fun unrevert(id: String, directory: String?) { call("POST", "/session/$id/unrevert", dir(directory)) }
 
-    suspend fun statuses(directory: String?): Map<String, JsonObject> =
-        (call("GET", "/session/status", dir(directory)) as? JsonObject)?.mapNotNull { (k, v) -> (v as? JsonObject)?.let { k to it } }?.toMap().orEmpty()
+    suspend fun statuses(directory: String?): Map<String, JsonObject> {
+        val out = HashMap<String, JsonObject>()
+        fun put(o: JsonElement?) {
+            (o as? JsonObject)?.forEach { (k, v) -> (v as? JsonObject)?.let { out[k] = it } }
+        }
+        put(call("GET", "/session/status", dir(directory)))
+        for (b in laneBases()) runCatching { put(call("GET", "/session/status", dir(directory), base = b)) }
+        return out
+    }
 
     suspend fun messages(id: String, directory: String?, limit: Int = 300): List<MessageWithParts> =
         parseMessages(call("GET", "/session/$id/message", dir(directory) + mapOf("limit" to limit.toString())) ?: JsonArray(emptyList()))
@@ -298,23 +336,47 @@ class OpenCodeApi(
 
     // ---------- permissions and questions ----------
 
-    suspend fun permissions(directory: String?): List<PermissionReq> =
-        (call("GET", "/permission", dir(directory)) as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parsePermission) }
-
-    suspend fun replyPermission(requestId: String, directory: String?, reply: String) {
-        call("POST", "/permission/$requestId/reply", dir(directory), buildJsonObject { put("reply", reply) })
+    suspend fun permissions(directory: String?): List<PermissionReq> {
+        val out = ArrayList<PermissionReq>()
+        fun add(o: JsonElement?, base: String?) {
+            (o as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parsePermission) }.forEach { r ->
+                if (base != null) pendingOn[r.id] = base
+                out += r
+            }
+        }
+        add(call("GET", "/permission", dir(directory)), null)
+        for (b in laneBases()) runCatching { add(call("GET", "/permission", dir(directory), base = b), b) }
+        return out
     }
 
-    suspend fun questions(directory: String?): List<QuestionReq> =
-        (call("GET", "/question", dir(directory)) as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseQuestion) }
+    suspend fun replyPermission(requestId: String, directory: String?, reply: String, sessionId: String? = null) {
+        val base = pendingOn[requestId] ?: sessionBase(sessionId)
+        call("POST", "/permission/$requestId/reply", dir(directory), buildJsonObject { put("reply", reply) }, base = base)
+    }
 
-    suspend fun replyQuestion(requestId: String, directory: String?, answers: List<List<String>>) {
+    suspend fun questions(directory: String?): List<QuestionReq> {
+        val out = ArrayList<QuestionReq>()
+        fun add(o: JsonElement?, base: String?) {
+            (o as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseQuestion) }.forEach { q ->
+                if (base != null) pendingOn[q.id] = base
+                out += q
+            }
+        }
+        add(call("GET", "/question", dir(directory)), null)
+        for (b in laneBases()) runCatching { add(call("GET", "/question", dir(directory), base = b), b) }
+        return out
+    }
+
+    suspend fun replyQuestion(requestId: String, directory: String?, answers: List<List<String>>, sessionId: String? = null) {
+        val base = pendingOn[requestId] ?: sessionBase(sessionId)
         call("POST", "/question/$requestId/reply", dir(directory), buildJsonObject {
             putJsonArray("answers") { answers.forEach { a -> add(buildJsonArray { a.forEach { add(JsonPrimitive(it)) } }) } }
-        })
+        }, base = base)
     }
 
-    suspend fun rejectQuestion(requestId: String, directory: String?) { call("POST", "/question/$requestId/reject", dir(directory)) }
+    suspend fun rejectQuestion(requestId: String, directory: String?, sessionId: String? = null) {
+        call("POST", "/question/$requestId/reject", dir(directory), base = pendingOn[requestId] ?: sessionBase(sessionId))
+    }
 
     // ---------- providers and models ----------
 

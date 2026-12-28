@@ -14,6 +14,7 @@ import app.ocmobile.api.parsePermission
 import app.ocmobile.api.parseQuestion
 import app.ocmobile.api.str
 import app.ocmobile.runtime.Egress
+import app.ocmobile.runtime.LaneServers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.drop
@@ -303,7 +304,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             if (Graph.devices.activeId.value != device) return
             val (auto, manual) = perms.partition { autoAllows(it.permission) }
             permissions.value = settled(permsBefore, permissions.value.associateBy { it.id }, manual.associateBy { it.id }).values.toList()
-            auto.forEach { r -> Graph.scope.launch { runCatching { api.replyPermission(r.id, session(r.sessionID)?.directory, "once") } } }
+            auto.forEach { r -> Graph.scope.launch { runCatching { api.replyPermission(r.id, session(r.sessionID)?.directory, "once", r.sessionID) } } }
             questions.value = settled(qsBefore, questions.value.associateBy { it.id }, qs.associateBy { it.id }).values.toList()
             // before the cut-off tasks go on: they become busy, and the list from before that would say they aren't
             statuses.value = settled(stBefore, statuses.value, st)
@@ -365,7 +366,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             delay(4200)
             if (undo.value === u) undo.value = null
             if (undone) return@launch
-            ids.forEach { id -> runCatching { api.deleteSession(id, dirs[id]) }; dropWorkspace(id, dirs[id]); forget(id) }
+            ids.forEach { id -> runCatching { api.deleteSession(id, dirs[id]) }; dropWorkspace(id, dirs[id]); LaneRouter.forget(id); forget(id) }
             leaving -= ids.toSet()
             refreshSessions()
         }
@@ -421,7 +422,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 // the mode already allows this: answer ourselves, don't bother the user (old sessions, agent rules)
                 if (autoAllows(r.permission)) {
                     val dir = e.directory ?: session(r.sessionID)?.directory
-                    Graph.scope.launch { runCatching { api.replyPermission(r.id, dir, "once") }.onFailure { permissions.update { l -> l.filterNot { it.id == r.id } + r } } }
+                    Graph.scope.launch { runCatching { api.replyPermission(r.id, dir, "once", r.sessionID) }.onFailure { permissions.update { l -> l.filterNot { it.id == r.id } + r } } }
                 } else permissions.update { l -> l.filterNot { it.id == r.id } + r }
             }
             "permission.replied" -> p.str("requestID")?.let { rid -> permissions.update { l -> l.filterNot { it.id == rid } } }
@@ -549,6 +550,13 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         if (sessionId in stopping.keys) kotlinx.coroutines.withTimeoutOrNull(10_000) { while (sessionId in stopping.keys) delay(100) }
         stopping.remove(sessionId)
         if (chat(sessionId).messages.lastOrNull { !it.info.isUser }?.info?.let { it.isSummary && it.error != null } == true) dropFailedSummary(sessionId)
+        // per-chat IPs: a chat gets its lane the first time it speaks, and that lane's server is up before the
+        // message goes out (if it cannot come up, the call stays on the main server by itself)
+        val lane = LaneRouter.assign(sessionId)
+        if (lane > 0) {
+            val up = runCatching { Egress.ensureLane(lane) && LaneServers.ensure(lane) }.getOrDefault(false)
+            if (up) LaneServers.touch(lane)
+        }
         val ruleKey = prefs.permissionMode + "/" + prefs.memoryOn(sessionId) + "/" + prefs.memoryEnabled + "/" + Team.mode + Team.always.sorted() + Team.pool + prefs.teamMembers.hashCode() +
             (if (mega != null) "/mega/" + MegaSearch.ruleKey(sessionId) else "")
         if (ruled[sessionId] != ruleKey) runCatching {
@@ -719,7 +727,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 if (item.custom) listOf("No answer from me for 10 minutes. Pick the option you think is best and carry on.") // i18n-ignore
                 else listOfNotNull(item.options.firstOrNull()?.label)
             }
-            runCatching { api.replyQuestion(q.id, dir ?: session(q.sessionID)?.directory, answers) }
+            runCatching { api.replyQuestion(q.id, dir ?: session(q.sessionID)?.directory, answers, q.sessionID) }
                 .onSuccess { questions.update { l -> l.filterNot { it.id == q.id } } }
         }
     }
@@ -871,39 +879,37 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         if (start) {
             switching = true
             Graph.scope.launch {
-                var fellBack = false
+                var failed: String? = null
                 try {
-                    val ok = Egress.rotate(id)
-                    if (!ok) {
-                        fellBack = true
-                        return@launch
-                    }
-                    rotateTimes.addLast(System.currentTimeMillis())
                     while (true) {
-                        val ids = synchronized(limitWaiting) {
+                        val pending = synchronized(limitWaiting) {
                             if (limitWaiting.isEmpty()) { limitRunning.set(false); emptyList() }
                             else { val l = limitWaiting.toList(); limitWaiting.clear(); l }
                         }
-                        if (ids.isEmpty()) break
-                        ids.forEach { waiting ->
-                            runCatching { resumeOnNewIp(waiting) }
+                        if (pending.isEmpty()) break
+                        // chats of the main route rotate the main exit; chats of a per-chat lane rotate that lane's exit
+                        for ((lane, ids) in pending.groupBy { LaneRouter.laneOf(it) }) {
+                            val lead = if (id in ids) id else ids.first()
+                            val ok = if (lane > 0) Egress.rotateLane(lane, lead) else Egress.rotate(lead)
+                            if (!ok) { if (failed == null) failed = ids.first(); continue }
+                            rotateTimes.addLast(System.currentTimeMillis())
+                            ids.forEach { waiting ->
+                                runCatching { resumeOnNewIp(waiting) }
+                            }
+                            if (lane > 0) {
+                                runCatching { LaneServers.ensure(lane) }
+                                LaneServers.touch(lane)
+                            }
                         }
                     }
                 } catch (_: Exception) {
                 } finally {
                     switching = false
-                    if (fellBack) {
-                        val ids = synchronized(limitWaiting) {
-                            limitRunning.set(false)
-                            limitWaiting.toList().also { limitWaiting.clear() }
-                        }
-                        ids.firstOrNull()?.let { hop(it) }
-                    } else {
-                        synchronized(limitWaiting) {
-                            if (limitWaiting.isNotEmpty()) limitWaiting.clear()
-                            limitRunning.set(false)
-                        }
+                    val left = synchronized(limitWaiting) {
+                        limitRunning.set(false)
+                        limitWaiting.toList().also { limitWaiting.clear() }
                     }
+                    (failed ?: left.firstOrNull())?.let { hop(it) }
                 }
             }
         }
@@ -996,6 +1002,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     suspend fun createSession(directory: String): Session {
         val s = api.createSession(directory, permission = permissionRules())
         upsert(s)
+        // per-chat IPs: every new chat picks its exit lane right away, so the lanes stay evenly filled
+        LaneRouter.assign(s.id)
         return s
     }
 }
