@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.0.25](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.24...v0.0.25) (2026-12-29)
+
+
+### Bug Fixes
+
+* **chat:** a newer send cancels the older start watch ([99949d4](https://github.com/lippeziny/cl0udly-mobile/commit/99949d4ca38bdc179f36c0a9da28e84189b8cf00))
+* **chat:** stop prompts stranded when the previous loop is still closing ([f4f8895](https://github.com/lippeziny/cl0udly-mobile/commit/f4f8895ee65fe85d7b43a72432e9177e2f251bf4))
+* **chat:** stop prompts stranded while the previous loop is closing ([bb65f35](https://github.com/lippeziny/cl0udly-mobile/commit/bb65f350ef9a04c1aaece3732a8fed426852eb6c))
+
 ## [0.0.24](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.23...v0.0.24) (2026-12-29)
 
 
