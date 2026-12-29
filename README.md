@@ -90,6 +90,38 @@ The project's site: [almost.ink/en/download/cl0udly](https://almost.ink/en/downl
 
 **Languages.** English, Russian and Brazilian Portuguese.
 
+## Changes in this fork
+
+This repository is a fork of [mistqkw/cl0udly-mobile](https://github.com/mistqkw/cl0udly-mobile), based on v0.0.5 beta-1 with upstream fixes merged along the way. Everything below is on top of upstream; the app version follows the fork's own releases (see [CHANGELOG.md](CHANGELOG.md)), and every release has its signed APK attached directly (`cl0udly-mobile-vX.Y.Z.apk`).
+
+### New IP (egress)
+
+- **Settings → New IP**: choose the exit route — Off, Cloudflare WARP, a proxy list, or Tor — and see live status, the current exit IP and its location, the log, and an IP check (clean or rate-limited). A manual **New IP** button swaps the exit at any time.
+- **WARP slots**: user-space WARP through `wgcf` + `wireproxy` (bundled arm64 binaries, no root); a pair of slots serves the main route, and two extra dedicated slots (`c1`, `c2`) serve chat lanes. Proxy lists come from proxyscrape; Tor exits through its local HTTP tunnel port.
+- **Local front proxy** on `127.0.0.1:41000`: the server's proxy variables go through the front, so a new exit IP applies to the running server without restarting it.
+- **Engine holder**: the engine (`assets/mtk-ipboost`, from Mobile TK) runs in its own persistent proot holder, on dedicated ports (switchboard `40200`, fronts `41000`/`41001`) kept clear of the phone bridge. The verified exit is kept across app restarts, exits flagged as limited are remembered and avoided per /64 key, and a small clean-IP probe runs before a new exit is trusted.
+- **Automatic new IP**: when a chat stops on a limit answer from its provider, the app can swap to a fresh exit and send again; chats that stopped on a limit are queued and resumed together on the new IP. The auto-swap can be switched on or off in the New IP screen.
+- **Limit consumption ring**: an estimate (time-based, from recent exits that ended on a limit) shown as a ring in the chat and home screens — fills while on an IP, blinks when the limit hits, shows a check on a clean IP; persisted across restarts; tapping it opens New IP. Rotation results appear inline instead of popups.
+- **Helpers on a separate IP** (optional, Settings → New IP): a second exit (own front `41001`, idle WARP slot) for helpers/subagents, with a `lane_agents` tool that runs up to 5 helper tasks in parallel over that exit; the team instruction tells the agent when to use it.
+- **Different IP for each chat** (optional, Settings → New IP, WARP only): every chat is assigned one of three exits — the main route plus the two dedicated WARP slots — and keeps it across messages. Each lane runs its own `opencode serve` (`4201`, `4202`) with that lane's proxy settings; session requests and the event stream are routed to the chat's lane server; lanes stop after 10 minutes idle; a chat that hits a limit rotates only its own lane; sub-sessions (helpers) follow their parent chat; lane assignments are even and persisted per session id.
+
+### Agents, tasks and other phones
+
+- **Agent seeding**: a custom agent profile is installed and seeded as the default on first launch; `/agent` cycles the directory agents, and directory agents are listed in the picker.
+- **Scheduled tasks**: a *Scheduled tasks* screen in the side menu (create, edit, enable, cancel), phone tools `schedule_task`, `list_scheduled_tasks` and `cancel_scheduled_task`, a `scheduled-tasks` skill, and a fixed memory note about them. Tasks run once, daily or weekly; each run opens a new chat in the chosen folder with its prompt.
+- **Paired phones and remote work**: *Share this phone* and sending tasks to a paired phone through the phone tools (`remote_devices`, `remote_task`, `remote_result`, `remote_agents` — up to 5 parallel tasks on the other phone); shared chats, chat handoff, memory sync, distributed agents across phones, and an automatic log doctor; optional Tailscale node for *Share this phone* (auth key or API token).
+- **Phone bridge**: the local MCP server exposes the tools above besides the phone tools, each still individually switchable.
+
+### Server and app
+
+- **Keep the server alive**: the foreground service notification follows the real server state; the server stops when the app is swiped away with nothing running and starts again after Force Stop; `onDestroy` no longer kills proot; the event stream reconnects in place only when health is dead; supervision is guarded by a mutex with a 45 s grace period.
+- **Physical keyboard**: Enter sends by default.
+- **Layout fixes**: chess board and result screen fit in landscape; wide windows keep the screen beside the side list.
+
+### Build and releases
+
+- GitHub Actions build a signed APK for every release; release-please keeps `version.txt` and `CHANGELOG.md` and opens the release PR; the APK is uploaded to the Release automatically. A manual *Build APK* workflow is also available for any branch. Gradle heap was raised for packaging the bundled WARP binaries.
+
 ## How it works
 
 - `runtime/` downloads and unpacks the rootfs and OpenCode and runs them through proot (from Termux, shipped as `libproot.so` in `jniLibs`). `ServerService` is a foreground service that keeps the server alive.
@@ -98,6 +130,8 @@ The project's site: [almost.ink/en/download/cl0udly](https://almost.ink/en/downl
 - `ui/` is the Compose app. Looks live in `ui/theme/Looks.kt`, the chart and picture blocks in `ui/components/RichBlocks.kt`.
 - `tools/connect-qr.sh` starts OpenCode on a computer and prints the QR code for the app.
 - `tools/promo/` has the scripts for the promo videos and banners.
+
+Fork additions: `runtime/Egress.kt`, `runtime/EgressLimit.kt`, `runtime/LaneServers.kt`, `data/LaneRouter.kt` and `assets/mtk-ipboost/` implement Settings → New IP (slots, fronts, probes, lanes); `data/Scheduler.kt` holds scheduled tasks; `data/RemoteShare.kt`, `data/RemoteTasks.kt`, `data/RemoteChats.kt`, `data/RemoteSync.kt` and `runtime/Tailscale.kt` implement paired phones and sharing; `data/LogDoctor.kt` is the automatic log doctor; `PhoneBridge.kt` carries the added phone tools.
 
 OpenCode is pinned to 1.19.4 (`RuntimeController.OC_VERSION`), the version the app is tested against.
 
@@ -109,7 +143,9 @@ OpenCode is pinned to 1.19.4 (`RuntimeController.OC_VERSION`), the version the a
 ./gradlew :app:assembleDebug
 ```
 
-JDK 21 is required. Release builds are made by GitHub Actions when a `v*` tag is pushed (`.github/workflows/release.yml`).
+JDK 21 is required.
+
+Releases are cut by release-please (`.github/workflows/release-please.yml`): merging its `chore(main): release x.y.z` pull request creates the tag and Release, and the `apk` job in the same workflow builds the signed APK and attaches it to the Release. A pushed `v*` tag is also handled by `.github/workflows/release.yml`. On every push to `main` (or on demand, `workflow_dispatch`, for any branch) `.github/workflows/build-apk.yml` builds a signed APK and uploads it as a workflow artifact. Signing uses the `SIGNING_KEYSTORE_B64` secret (falls back to `ANDROID_KEYSTORE_BASE64`, then to an ephemeral debug key).
 
 ## Contributing
 
