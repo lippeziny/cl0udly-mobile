@@ -483,7 +483,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     fun releaseQueue(id: String) { lastError.remove(id); changeQueue { it.release(id) } }
 
     /** Nothing runs in the chat and nothing is about to: no question open, no retry, no compacting, no rewinding. */
-    private fun quiet(id: String): Boolean = statuses.value[id] == null && !stopping.containsKey(id) && !stoppedByHand(id) && id !in compacting && !switching &&
+    private fun quiet(id: String): Boolean = statuses.value[id] == null && !stopping.containsKey(id) && !stoppedByHand(id) && id !in compacting && switching.get() == 0 &&
         id !in stalled.value && id !in interrupted.value && !sendingNow.contains(id) &&
         permissions.value.none { it.sessionID == id } && questions.value.none { it.sessionID == id } &&
         System.currentTimeMillis() - (cutForSend[id] ?: 0) > 10_000 && (Graph.devices.isRemote || Graph.runtime.state.value is app.ocmobile.runtime.RuntimeState.Running)
@@ -895,7 +895,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         }
     }
 
-    private var switching = false
+    /** Switches of model or exit running right now. A count, not a flag: a hop started during a rotation must not clear its "busy". */
+    private val switching = java.util.concurrent.atomic.AtomicInteger(0)
     /** Free models already tried for the last message of a chat ("provider/model"). */
     private val hopped = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
 
@@ -949,7 +950,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             if (!limitRunning.get()) { limitRunning.set(true); start = true }
         }
         if (start) {
-            switching = true
+            switching.incrementAndGet()
             Graph.scope.launch {
                 var failed: String? = null
                 try {
@@ -976,7 +977,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                     }
                 } catch (_: Exception) {
                 } finally {
-                    switching = false
+                    switching.decrementAndGet()
                     val left = synchronized(limitWaiting) {
                         limitRunning.set(false)
                         limitWaiting.toList().also { limitWaiting.clear() }
@@ -1009,8 +1010,10 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         if (!canHop(id) || Limits.nextFree(tried = hopped[id].orEmpty() + cur) == null) return false
         Graph.scope.launch {
             // the hop that led to this model may still be finishing
-            kotlinx.coroutines.withTimeoutOrNull(10_000) { while (switching) delay(50) }
-            if (prefs.providerId + "/" + prefs.modelId == cur) hop(id, msg)
+            kotlinx.coroutines.withTimeoutOrNull(10_000) { while (switching.get() > 0) delay(50) }
+            val moved = prefs.providerId + "/" + prefs.modelId == cur && hop(id, msg)
+            // nothing could take over after all: say what failed instead of leaving the chat silent
+            if (!moved) toasts.tryEmit(readable(msg))
         }
         return true
     }
@@ -1043,12 +1046,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * per message of yours. What the agent has already done stays: then it is told to continue, and only a message
      * nothing was done for is sent again. A model you pay for is never swapped, that is your choice to make.
      */
-    private fun hop(id: String, why: String = "") {
+    private fun hop(id: String, why: String = ""): Boolean {
         val cur = prefs.providerId + "/" + prefs.modelId
-        if (switching || !canHop(id)) return
+        if (switching.get() > 0 || !canHop(id)) return false
         val from = Graph.catalog.providers.value.firstOrNull { it.id == prefs.providerId }?.models?.get(prefs.modelId)?.name?.ifBlank { null } ?: prefs.modelId
         val tried = hopped[id].orEmpty() + cur
-        switching = true
+        switching.incrementAndGet()
         Graph.scope.launch {
             try {
                 val list = chats[id]?.messages ?: return@launch
@@ -1060,7 +1063,11 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 val worked = list.drop(at + 1).any { m -> m.parts.any { it.type == "tool" || it.type == "text" && it.text.isNotBlank() } }
                 val next = Limits.nextFree(tried = tried)
                 if (next == null) {
-                    if (!(FreeModels.copilotWanted() && FreeModels.enableCopilot())) return@launch
+                    // nothing took over: the refusal this hop was meant to hide is shown instead
+                    if (!(FreeModels.copilotWanted() && FreeModels.enableCopilot())) {
+                        if (why.isNotBlank()) toasts.tryEmit(readable(why))
+                        return@launch
+                    }
                     toasts.tryEmit("The model isn't answering, switched to GitHub Copilot")
                 } else {
                     prefs.providerId = next.first; prefs.modelId = next.second; prefs.variant = ""
@@ -1073,8 +1080,9 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 } else edit(Graph.app, id, last, text, emptyList(), internal = true)
             } catch (e: Exception) {
                 toasts.tryEmit(e.message ?: "Could not switch the model")
-            } finally { switching = false }
+            } finally { switching.decrementAndGet() }
         }
+        return true
     }
 
     /**
@@ -1082,8 +1090,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * and resend the last message. With none, the retry card stays and offers the free options.
      */
     private fun fallToFree(id: String, capped: String, name: String) {
-        if (switching) return
-        switching = true
+        if (switching.get() > 0) return
+        switching.incrementAndGet()
         Graph.scope.launch {
             try {
                 val last = chats[id]?.messages?.lastOrNull { it.info.isUser } ?: return@launch
@@ -1098,7 +1106,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 edit(Graph.app, id, last, text, emptyList())
             } catch (e: Exception) {
                 toasts.tryEmit(e.message ?: "Could not switch the model")
-            } finally { switching = false }
+            } finally { switching.decrementAndGet() }
         }
     }
 
