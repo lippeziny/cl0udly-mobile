@@ -157,6 +157,7 @@ fun OcRoot() {
     val resumed by app.ocmobile.data.Widgets.resumed.collectAsState()
     val bg = androidx.compose.runtime.rememberUpdatedState(c.bg)
     LaunchedEffect(resumed) { if (resumed) (view.context as? android.app.Activity)?.let { ScreenGuard.watch(it) { bg.value.toArgb() } } }
+    ShakeToReport()
     val rt by Graph.runtime.state.collectAsState()
     // where the finger last went down: cl0udly's windows open right there
     // before the first Mega search the whole app shakes once, then the risk notice opens
@@ -617,6 +618,7 @@ private fun RouteContent(r: Route, nav: Nav, open: () -> Unit) {
         Route.Terminal -> app.ocmobile.ui.screens.TerminalScreen(nav)
         Route.Egress -> EgressScreen(nav)
         Route.RemoteTasks -> RemoteTasksScreen(nav)
+        Route.Report -> app.ocmobile.ui.screens.ReportScreen(nav)
         is Route.Files -> app.ocmobile.ui.screens.FilesScreen(r.path, nav)
         Route.Appearance -> AppearanceScreen(nav)
         Route.SideMenu -> app.ocmobile.ui.screens.SideMenuScreen(nav)

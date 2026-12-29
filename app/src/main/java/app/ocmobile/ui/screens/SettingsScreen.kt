@@ -211,6 +211,7 @@ fun SettingsScreen(nav: Nav, onMenu: () -> Unit) {
             }
             Spacer(Modifier.height(16.dp))
             SettingsGroup(Modifier.riseIn(5)) {
+                SettingsRow("Report a problem", subtitle = "Screenshot, server state, WARP, sessions and last messages → issue on the fork (or shake the phone)", icon = Ic.Warning, onClick = { nav.push(Route.Report) })
                 SettingsRow("Report a bug", subtitle = "Opens an issue on GitHub with the details filled in", icon = Ic.Warning, onClick = { dialog = "bug" })
             }
             if (prefs.signedIn.isNotBlank()) {

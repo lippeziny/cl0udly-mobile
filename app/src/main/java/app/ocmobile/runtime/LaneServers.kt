@@ -31,7 +31,7 @@ object LaneServers {
     /** 4201, 4202... (4097 is the phone MCP bridge; 4096 the main server). */
     private const val BASE_PORT = 4200
     private const val IDLE_MS = 10 * 60_000L
-    private const val START_TIMEOUT_MS = 90_000L
+    private const val START_TIMEOUT_MS = 60_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<Int, Job>()
@@ -40,27 +40,30 @@ object LaneServers {
     @Volatile private var ticker: Job? = null
     private val _ports = MutableStateFlow<Set<Int>>(emptySet())
 
-    /** Local ports of the lane servers running right now. */
+    /**
+     * Local ports of the lane servers that answered a health check right now. A server that is still
+     * starting (or died) is not listed, so OpenCodeApi and EventHub never talk to a half-up lane.
+     */
     val ports: StateFlow<Set<Int>> = _ports.asStateFlow()
 
     fun portOf(lane: Int): Int = BASE_PORT + lane
     fun baseUrl(lane: Int): String = "http://127.0.0.1:${portOf(lane)}"
-    fun isRunning(lane: Int): Boolean = jobs[lane]?.isActive == true
-    fun runningLanes(): List<Int> = jobs.keys.filter { isRunning(it) }.sorted()
+    fun isRunning(lane: Int): Boolean = portOf(lane) in _ports.value
+    fun runningLanes(): List<Int> = _ports.value.map { it - BASE_PORT }.sorted()
     fun touch(lane: Int) { lastUsed[lane] = System.currentTimeMillis() }
 
-    /** Makes sure lane [lane]'s server answers; true when it is up. */
+    /** Makes sure lane [lane]'s server answers; true when it is healthy. */
     suspend fun ensure(lane: Int): Boolean {
         if (lane <= 0) return true
-        if (jobs[lane]?.isActive == true) { touch(lane); return true }
+        if (isRunning(lane)) { touch(lane); return true }
         val m = locks.getOrPut(lane) { Mutex() }
         return m.withLock {
-            if (jobs[lane]?.isActive == true) { touch(lane); return@withLock true }
+            if (isRunning(lane)) { touch(lane); return@withLock true }
             val env = Egress.laneEnv(lane)
             if (env.isEmpty()) return@withLock false
             val port = portOf(lane)
             touch(lane)
-            val job = scope.launch {
+            val job = jobs[lane]?.takeIf { it.isActive } ?: scope.launch {
                 val me = coroutineContext[Job]
                 runCatching {
                     Graph.runtime.runGuest(
@@ -72,13 +75,14 @@ object LaneServers {
                     )
                 }
                 if (jobs.remove(lane, me)) _ports.update { it - port }
-            }
-            jobs[lane] = job
-            _ports.update { it + port }
-            ensureTicker()
+            }.also { jobs[lane] = it; ensureTicker() }
             val deadline = System.currentTimeMillis() + START_TIMEOUT_MS
             while (System.currentTimeMillis() < deadline && job.isActive) {
-                if (health(port)) { touch(lane); return@withLock true }
+                if (health(port)) {
+                    touch(lane)
+                    _ports.update { it + port }
+                    return@withLock true
+                }
                 delay(350)
             }
             stop(lane)

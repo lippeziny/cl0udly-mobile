@@ -55,6 +55,8 @@ sealed interface Route {
     data object Egress : Route
     /** Tasks sent to paired phones and their results. */
     data object RemoteTasks : Route
+    /** Shake or Settings → Report a problem: description, screenshot, logs, sessions. */
+    data object Report : Route
     /** The local Ubuntu's files, from [path] (a path inside Ubuntu). */
     data class Files(val path: String) : Route
     data class Preview(val url: String, val sessionId: String?) : Route
@@ -140,6 +142,7 @@ object NavMemory {
         Route.Terminal,
         Route.Egress,
         Route.RemoteTasks,
+        Route.Report,
         ).associateBy { it.toString() }
     }
 

@@ -71,15 +71,15 @@ fun EgressScreen(nav: Nav) {
                     trailing = { OcSwitch(p.egressAuto) { p.egressAuto = it } },
                 )
                 SettingsRow(
-                    "Different IP for each chat",
+                    "Different IP for each chat (beta)",
                     subtitle = when {
                         p.egressPreset != "warp" -> "Needs Cloudflare WARP (it has per-chat exit slots)"
                         p.egressPerChat && st.lanes.any { it.ready && it.ip.isNotBlank() } -> {
                             val exits = listOfNotNull(st.ip.takeIf { it.isNotBlank() }) + st.lanes.filter { it.ready && it.ip.isNotBlank() }.map { it.ip }
                             "Chats spread over ${exits.size} exits: " + exits.joinToString(" · ")
                         }
-                        p.egressPerChat -> "Turning on… (starting the per-chat exits)"
-                        else -> "Off: every chat shares one exit IP"
+                        p.egressPerChat -> "Beta — turning on… (starting the per-chat exits)"
+                        else -> "Beta, off: every chat shares one exit IP"
                     },
                     icon = Ic.Chat,
                     trailing = {
@@ -89,12 +89,12 @@ fun EgressScreen(nav: Nav) {
                     },
                 )
                 SettingsRow(
-                    "Helpers on a separate IP",
+                    "Helpers on a separate IP (beta)",
                     subtitle = when {
                         p.egressPreset != "warp" -> "Needs Cloudflare WARP (it has a second exit slot)"
-                        st.helperReady -> "Helpers exit at ${st.helperIp}${if (st.helperLoc.isNotBlank()) " · ${st.helperLoc}" else ""}; the chat keeps ${st.ip.ifBlank { "its IP" }}"
-                        p.egressSplitHelpers -> "Turning on… (starting the second exit)"
-                        else -> "Off: chat, agents and helpers share one exit IP"
+                        st.helperReady -> "Beta — helpers exit at ${st.helperIp}${if (st.helperLoc.isNotBlank()) " · ${st.helperLoc}" else ""}; the chat keeps ${st.ip.ifBlank { "its IP" }}"
+                        p.egressSplitHelpers -> "Beta — turning on… (starting the second exit)"
+                        else -> "Beta, off: chat, agents and helpers share one exit IP"
                     },
                     icon = Ic.Shield,
                     trailing = {
@@ -105,7 +105,7 @@ fun EgressScreen(nav: Nav) {
                 )
             }
             Txt(
-                "The server restarts when the route changes. WARP needs no account or root; its peer is registered once. A free proxy is tested for a live exit; Tor is installed in Ubuntu the first time.",
+                "Beta: both extra-exit options above can delay or fail sends while a WARP lane starts; leave them off if chats get stuck.\n\nThe server restarts when the route changes. WARP needs no account or root; its peer is registered once. A free proxy is tested for a live exit; Tor is installed in Ubuntu the first time.",
                 Modifier.padding(horizontal = 20.dp, vertical = 8.dp), size = 13.sp, color = c.textDim, lineHeight = 18.sp,
             )
             SectionLabel("Now")

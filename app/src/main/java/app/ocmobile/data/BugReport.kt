@@ -15,7 +15,8 @@ import kotlinx.coroutines.launch
  * The server password and tokens are cut out of the log.
  */
 object BugReport {
-    private const val REPO = "mistqkw/cl0udly-mobile"
+    /** Fork repository, or the issue repository set in Settings → Log doctor. */
+    val REPO: String get() = Report.repo()
     // GitHub cuts links that are too long; the log is shortened so everything fits
     private const val MAX_URL = 7000
 

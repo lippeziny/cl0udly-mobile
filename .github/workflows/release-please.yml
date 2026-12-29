@@ -1,6 +1,7 @@
-# Release-please cuts every version: it opens a "chore(main): release x.y.z" PR with the changelog and the
-# bump in version.txt; merging it creates the tag and the Release (notes come from the commits), then the
-# apk job builds the APK and attaches it to that same Release.
+# Beta channel: release-please opens a "chore(main): release x.y.z-beta.N" PR with the changelog and the
+# bump in version.txt; merging it creates the tag and a prerelease Release (notes come from the commits),
+# then the apk job builds the APK and attaches it to that same prerelease. Official releases are cut only
+# by hand with Promote beta to release (promote.yml) after dj authorizes it.
 name: Release Please
 
 on:

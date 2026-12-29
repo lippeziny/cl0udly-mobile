@@ -629,12 +629,15 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         if (sessionId in stopping.keys) kotlinx.coroutines.withTimeoutOrNull(10_000) { while (sessionId in stopping.keys) delay(100) }
         stopping.remove(sessionId)
         if (chat(sessionId).messages.lastOrNull { !it.info.isUser }?.info?.let { it.isSummary && it.error != null } == true) dropFailedSummary(sessionId)
-        // per-chat IPs: a chat gets its lane the first time it speaks, and that lane's server is up before the
-        // message goes out (if it cannot come up, the call stays on the main server by itself)
+        // per-chat IPs: a chat gets its lane the first time it speaks, and the lane is warmed up in the
+        // background so a slow WARP exit never holds this message. Until the lane server is healthy the
+        // request stays on the main route (LaneServers.isRunning only reports ready servers).
         val lane = LaneRouter.assign(sessionId)
         if (lane > 0) {
-            val up = runCatching { Egress.ensureLane(lane) && LaneServers.ensure(lane) }.getOrDefault(false)
-            if (up) LaneServers.touch(lane)
+            LaneServers.touch(lane)
+            if (!LaneServers.isRunning(lane)) Graph.scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { Egress.ensureLane(lane) && LaneServers.ensure(lane) }
+            }
         }
         val ruleKey = prefs.permissionMode + "/" + prefs.memoryOn(sessionId) + "/" + prefs.memoryEnabled + "/" + Team.mode + Team.always.sorted() + Team.pool + prefs.teamMembers.hashCode() +
             (if (mega != null) "/mega/" + MegaSearch.ruleKey(sessionId) else "")

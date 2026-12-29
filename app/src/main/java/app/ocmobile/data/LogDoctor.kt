@@ -292,8 +292,8 @@ object LogDoctor {
     }
 
     /** Opens the issue and returns its html_url. Throws with a readable message on failure. */
-    suspend fun submit(title: String, body: String): String = withContext(Dispatchers.IO) {
-        val repo = Graph.prefs.logIssueRepo.trim()
+    suspend fun submit(title: String, body: String, repoOverride: String? = null): String = withContext(Dispatchers.IO) {
+        val repo = (repoOverride ?: Graph.prefs.logIssueRepo).trim()
         if (!Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").matches(repo)) error("Set the issue repository as owner/repo")
         val token = Graph.prefs.logIssueToken.trim()
         if (token.isNotBlank()) {
@@ -319,7 +319,7 @@ object LogDoctor {
                 url.ifBlank { error("GitHub did not return the issue URL") }
             }
         } else if (Graph.prefs.githubLogin.isNotBlank()) {
-            if (Graph.runtime.state.value !is RuntimeState.Running) error("The server is not running")
+            if (!Graph.paths.rootfsReady) error("The Ubuntu environment is not set up yet")
             val dir = Graph.paths.host(BugReport.CHAT_DIR).apply { mkdirs() }
             val safeTitle = title.replace(Regex("\\s+"), " ").trim()
             File(dir, "auto-title.txt").writeText(safeTitle)
