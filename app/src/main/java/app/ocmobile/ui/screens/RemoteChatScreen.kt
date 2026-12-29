@@ -409,7 +409,7 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
                     }
                 }, danger = true)
             } else {
-                SmallButton("Send", { send() }, filled = true, enabled = !sending && (input.isNotBlank() || atts.isNotEmpty()))
+                SmallButton("Send", { send() }, filled = true)
             }
         }
     }
