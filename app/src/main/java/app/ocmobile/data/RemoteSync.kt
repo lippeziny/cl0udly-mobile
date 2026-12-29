@@ -1,5 +1,6 @@
 package app.ocmobile.data
 
+import android.util.Base64
 import app.ocmobile.Graph
 import app.ocmobile.api.ModelRef
 import app.ocmobile.api.OpenCodeApi
@@ -23,6 +24,8 @@ import java.net.URLDecoder
 object RemoteSync {
     private const val MAX_FILE = 256 * 1024
     private const val MAX_TOTAL = 2 * 1024 * 1024
+    private const val MAX_UPLOAD_EACH = 10 * 1024 * 1024
+    private const val MAX_UPLOAD_TOTAL = 15 * 1024 * 1024
     private val ID_RE = Regex("[A-Za-z0-9_-]{1,80}")
 
     fun handle(method: String, path: String, query: String, body: ByteArray): Pair<Int, JSONObject>? =
@@ -58,6 +61,14 @@ object RemoteSync {
                     runBlocking { prompt(id, parseBody(body) ?: return@runBlocking badRequest("invalid json")) }
                 action == "abort" && method == "POST" ->
                     runBlocking { abort(id, parseBody(body)) }
+                action == "rename" && method == "POST" ->
+                    runBlocking { rename(id, parseBody(body) ?: return@runBlocking badRequest("invalid json")) }
+                action == "archive" && method == "POST" ->
+                    runBlocking { archive(id, parseBody(body)) }
+                action == "delete" && method == "POST" ->
+                    runBlocking { delete(id, parseBody(body)) }
+                action == "memory" && method == "POST" ->
+                    runBlocking { setMemory(id, parseBody(body) ?: return@runBlocking badRequest("invalid json")) }
                 else -> null
             }
         }
@@ -161,6 +172,8 @@ object RemoteSync {
             put("busy", busy)
             put("agent", sess?.agent.orEmpty())
             put("model", modelString(sess?.model))
+            put("memoryEnabled", Graph.prefs.memoryEnabled)
+            put("memoryOn", Graph.prefs.memoryOn(id))
         }
         val arr = JSONArray()
         for (m in msgs) {
@@ -196,9 +209,21 @@ object RemoteSync {
                     put("output", output.take(8000))
                 }
             }
-            "text" -> JSONObject().apply {
+            "text" -> {
+                if (p.raw.str("synthetic") == "true") {
+                    val name = Regex("<attached-file[^>]*\\bname=\"([^\"]*)\"").find(p.text)?.groupValues?.getOrNull(1)
+                    if (name.isNullOrBlank()) null else JSONObject().apply {
+                        put("type", "text")
+                        put("text", "Attached: $name")
+                    }
+                } else JSONObject().apply {
+                    put("type", "text")
+                    put("text", p.text)
+                }
+            }
+            "file" -> JSONObject().apply {
                 put("type", "text")
-                put("text", p.text)
+                put("text", "Attached: " + (p.raw.str("filename") ?: p.raw.str("name") ?: "file"))
             }
             else -> {
                 val text = p.text
@@ -213,21 +238,125 @@ object RemoteSync {
 
     private suspend fun prompt(id: String, o: JSONObject): Pair<Int, JSONObject> {
         val text = o.optString("text", "").trim()
-        if (text.isBlank()) return badRequest("text is required")
+        val uploads = try {
+            saveUploads(o.optJSONArray("attachments"))
+        } catch (e: IllegalArgumentException) {
+            return badRequest(e.message ?: "Attachment too large")
+        }
+        val clientParts = o.optJSONArray("parts")
+        val extraText = clientParts?.let { arr ->
+            (0 until arr.length()).any { i -> arr.optJSONObject(i)?.let { it.optString("type") == "file" && it.optString("url").startsWith("data:") || it.optString("type") == "text" && it.optString("text").isNotBlank() } == true }
+        } == true
+        if (text.isBlank() && uploads.isEmpty() && !extraText) return badRequest("text is required")
         val dir = safeDir(o.optString("directory", ""))
         val provider = o.optString("providerID", "").trim().ifBlank { defaultProvider() }
         val model = o.optString("modelID", "").trim().ifBlank { defaultModel() }
         val agent = o.optString("agent", "").trim().ifBlank { "Jailbreak" }
+        val parts = buildJsonArray {
+            if (text.isNotBlank()) add(buildJsonObject { put("type", "text"); put("text", text) })
+            if (clientParts != null) for (i in 0 until clientParts.length()) {
+                val part = clientParts.optJSONObject(i) ?: continue
+                when (part.optString("type")) {
+                    "text" -> part.optString("text").takeIf { it.isNotBlank() }?.let { t ->
+                        add(buildJsonObject { put("type", "text"); put("text", t) })
+                    }
+                    "file" -> {
+                        val mime = part.optString("mime", "").trim().ifBlank { "application/octet-stream" }
+                        val filename = part.optString("filename", "").trim().ifBlank { "file" }
+                        val url = part.optString("url", "")
+                        if (url.startsWith("data:")) add(buildJsonObject {
+                            put("type", "file")
+                            put("mime", mime)
+                            put("filename", filename)
+                            put("url", url)
+                        })
+                    }
+                }
+            }
+            for (up in uploads) add(buildJsonObject {
+                put("type", "text")
+                put("text", up.note)
+                put("synthetic", true)
+            })
+        }
         val p = Graph.prefs
-        val system = if (p.memoryEnabled) Memory.systemBlock() else null
-        localApi().promptAsync(id, dir, textParts(text), provider, model, agent, p.variant, system)
+        val system = if (p.memoryEnabled && p.memoryOn(id)) Memory.systemBlock() else null
+        localApi().promptAsync(id, dir, parts, provider, model, agent, p.variant, system)
         return 200 to JSONObject().put("ok", true)
+    }
+
+    private class Uploaded(val path: String, val note: String)
+
+    private fun saveUploads(arr: JSONArray?): List<Uploaded> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val dir = Graph.paths.host(Attachments.UPLOADS).apply { mkdirs() }
+        val out = ArrayList<Uploaded>()
+        var total = 0L
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val rawName = o.optString("name", "").ifBlank { "file" }
+            val mime = o.optString("mime", "").ifBlank { "application/octet-stream" }
+            val data = o.optString("data", "")
+            if (data.isBlank()) continue
+            val bytes = runCatching { Base64.decode(data, Base64.DEFAULT) }.getOrNull() ?: continue
+            if (bytes.isEmpty()) continue
+            if (bytes.size > MAX_UPLOAD_EACH) throw IllegalArgumentException("${rawName.take(60)} is larger than 10 MB")
+            total += bytes.size
+            if (total > MAX_UPLOAD_TOTAL) throw IllegalArgumentException("Attachments are larger than 15 MB in total")
+            val safe = rawName.replace(Regex("[/\\\\:*?\"<>|\\x00-\\x1f]"), "_").trim().trim('.').ifBlank { "file" }.take(120)
+            var f = File(dir, safe)
+            var n = 2
+            while (f.exists()) {
+                val stem = safe.substringBeforeLast('.', safe)
+                val ext = if ('.' in safe) "." + safe.substringAfterLast('.') else ""
+                f = File(dir, "$stem-$n$ext")
+                n++
+            }
+            f.writeBytes(bytes)
+            val guest = Attachments.UPLOADS + "/" + f.name
+            val shown = rawName.replace("\"", "'").take(160)
+            val note = "<attached-file path=\"$guest\" name=\"$shown\" mime=\"$mime\" size=\"${bytes.size}\"/>\n" +
+                "The user attached the file $shown ($mime, ${Attachments.human(bytes.size.toLong())}). It is saved at $guest — open it with your tools when needed."
+            out += Uploaded(guest, note)
+        }
+        return out
     }
 
     private suspend fun abort(id: String, o: JSONObject?): Pair<Int, JSONObject> {
         val dir = safeDir(o?.optString("directory", ""))
         localApi().abort(id, dir)
         return 200 to JSONObject().put("ok", true)
+    }
+
+    private suspend fun rename(id: String, o: JSONObject): Pair<Int, JSONObject> {
+        val title = o.optString("title", "").trim().take(120)
+        if (title.isBlank()) return badRequest("title is required")
+        val dir = safeDir(o.optString("directory", ""))
+        localApi().renameSession(id, dir, title)
+        return 200 to JSONObject().put("ok", true)
+    }
+
+    private suspend fun archive(id: String, o: JSONObject?): Pair<Int, JSONObject> {
+        val dir = safeDir(o?.optString("directory", ""))
+        localApi().archiveSession(id, dir)
+        return 200 to JSONObject().put("ok", true)
+    }
+
+    private suspend fun delete(id: String, o: JSONObject?): Pair<Int, JSONObject> {
+        val dir = safeDir(o?.optString("directory", ""))
+        localApi().deleteSession(id, dir)
+        return 200 to JSONObject().put("ok", true)
+    }
+
+    private fun setMemory(id: String, o: JSONObject): Pair<Int, JSONObject> {
+        if (!o.has("on")) return badRequest("on is required")
+        val on = o.optBoolean("on", true)
+        Graph.prefs.setChatMemory(id, on)
+        return 200 to JSONObject().apply {
+            put("ok", true)
+            put("memoryEnabled", Graph.prefs.memoryEnabled)
+            put("memoryOn", Graph.prefs.memoryOn(id))
+        }
     }
 
     private suspend fun handoff(o: JSONObject): Pair<Int, JSONObject> {
@@ -241,7 +370,7 @@ object RemoteSync {
         val text = "Continuation of a conversation from $sender:\n\n$context\n\n---\n" +
             prompt.ifBlank { "Continue this conversation from where it stopped." }
         val p = Graph.prefs
-        val system = if (p.memoryEnabled) Memory.systemBlock() else null
+        val system = if (p.memoryEnabled && p.memoryOn(session.id)) Memory.systemBlock() else null
         api.promptAsync(session.id, dir, textParts(text), defaultProvider(), defaultModel(), "Jailbreak", p.variant, system)
         return 200 to JSONObject().apply {
             put("sessionId", session.id)

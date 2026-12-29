@@ -1,7 +1,10 @@
 package app.ocmobile.data
 
+import android.content.Context
 import android.os.Build
+import android.util.Base64
 import app.ocmobile.Graph
+import app.ocmobile.api.Session
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,8 +19,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class RemoteSession(
     val peerId: String,
@@ -36,7 +44,15 @@ data class RemotePart(val type: String, val text: String = "", val tool: String 
 
 data class RemoteMessage(val id: String, val role: String, val agent: String = "", val error: String = "", val time: Long = 0L, val parts: List<RemotePart> = emptyList())
 
-data class RemoteTranscript(val sessionId: String, val title: String, val directory: String, val busy: Boolean, val messages: List<RemoteMessage>)
+data class RemoteTranscript(
+    val sessionId: String,
+    val title: String,
+    val directory: String,
+    val busy: Boolean,
+    val messages: List<RemoteMessage>,
+    val memoryEnabled: Boolean = true,
+    val memoryOn: Boolean = true,
+)
 
 private fun JSONObject.str(key: String): String = if (isNull(key)) "" else optString(key, "")
 
@@ -99,8 +115,13 @@ object RemoteChats {
             }.awaitAll().flatten()
         }
         _reachable.value = reach
-        _sessions.value = found.sortedByDescending { it.updated }
+        val pins = Graph.prefs.remotePinnedSet()
+        _sessions.value = found.sortedWith(compareByDescending<RemoteSession> { pinKey(it.peerId, it.id) in pins }.thenByDescending { it.updated })
     }
+
+    fun pinKey(peerId: String, sessionId: String): String = "$peerId|$sessionId"
+    fun isPinned(peerId: String, sessionId: String): Boolean = pinKey(peerId, sessionId) in Graph.prefs.remotePinnedSet()
+    fun togglePin(peerId: String, sessionId: String) { Graph.prefs.toggleRemotePin(pinKey(peerId, sessionId)) }
 
     suspend fun transcript(peerId: String, sessionId: String, directory: String): RemoteTranscript {
         val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
@@ -136,10 +157,15 @@ object RemoteChats {
             directory = session.str("directory").ifBlank { directory },
             busy = session.optBoolean("busy", false),
             messages = messages,
+            memoryEnabled = session.optBoolean("memoryEnabled", true),
+            memoryOn = session.optBoolean("memoryOn", true),
         )
     }
 
-    suspend fun prompt(peerId: String, sessionId: String, directory: String, text: String, agent: String? = null) {
+    suspend fun prompt(
+        peerId: String, sessionId: String, directory: String, text: String, agent: String? = null,
+        parts: JSONArray? = null, attachments: JSONArray? = null, timeoutMs: Int = 30_000,
+    ) {
         val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
         val body = JSONObject().apply {
             put("directory", directory)
@@ -147,13 +173,161 @@ object RemoteChats {
             put("providerID", Graph.prefs.providerId)
             put("modelID", Graph.prefs.modelId)
             if (!agent.isNullOrBlank()) put("agent", agent)
+            if (parts != null && parts.length() > 0) put("parts", parts)
+            if (attachments != null && attachments.length() > 0) put("attachments", attachments)
         }
-        PeerHttp.post(peer, "/clx/sync/session/$sessionId/prompt", body)
+        PeerHttp.post(peer, "/clx/sync/session/$sessionId/prompt", body, timeoutMs)
+    }
+
+    private const val UPLOAD_EACH_MAX = 10 * 1024 * 1024L
+    private const val UPLOAD_TOTAL_MAX = 15 * 1024 * 1024L
+    private const val INLINE_PDF_MAX = 8 * 1024 * 1024L
+
+    /**
+     * Sends a prompt with attachments the way a local chat would: pictures (and PDFs the model takes) go inline as
+     * data: URLs; everything else is uploaded and saved on the other phone's disk with a <attached-file> note.
+     */
+    suspend fun promptWithAttachments(
+        ctx: Context, peerId: String, sessionId: String, directory: String, text: String,
+        atts: List<Attachment>, agent: String? = null,
+    ) {
+        val parts = JSONArray()
+        val uploads = JSONArray()
+        if (atts.isNotEmpty()) withContext(Dispatchers.IO) {
+            val m = Graph.catalog.model(Graph.prefs.providerId, Graph.prefs.modelId)
+            var total = 0L
+            for (a in atts) {
+                val picture = a.isImage && a.mime != "image/svg+xml"
+                val pdf = a.mime == "application/pdf" && m?.capabilities?.input?.pdf == true
+                val size = runCatching { ctx.contentResolver.openAssetFileDescriptor(a.uri, "r")?.use { it.length } }.getOrNull() ?: -1L
+                if (picture && m?.supportsImages != false) {
+                    parts.put(JSONObject(Attachments.toFilePart(ctx, a).toString()))
+                    continue
+                }
+                if (pdf && size in 0..INLINE_PDF_MAX) {
+                    parts.put(JSONObject(Attachments.toFilePart(ctx, a).toString()))
+                    continue
+                }
+                if (size > UPLOAD_EACH_MAX) throw IOException("${a.name} is larger than 10 MB")
+                val bytes = ctx.contentResolver.openInputStream(a.uri)?.use { inp ->
+                    val o = ByteArrayOutputStream()
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val k = inp.read(buf)
+                        if (k < 0) break
+                        o.write(buf, 0, k)
+                        if (o.size() > UPLOAD_EACH_MAX) throw IOException("${a.name} is larger than 10 MB")
+                    }
+                    o.toByteArray()
+                } ?: throw IOException("Couldn't open ${a.name}")
+                total += bytes.size
+                if (total > UPLOAD_TOTAL_MAX) throw IOException("Attachments are larger than 15 MB in total")
+                uploads.put(JSONObject().apply {
+                    put("name", a.name)
+                    put("mime", a.mime)
+                    put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                })
+            }
+        }
+        prompt(peerId, sessionId, directory, text, agent, parts, uploads, timeoutMs = 180_000)
     }
 
     suspend fun abort(peerId: String, sessionId: String, directory: String) {
         val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
         PeerHttp.post(peer, "/clx/sync/session/$sessionId/abort", JSONObject().put("directory", directory))
+    }
+
+    suspend fun rename(peerId: String, sessionId: String, directory: String, title: String) {
+        val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
+        PeerHttp.post(peer, "/clx/sync/session/$sessionId/rename", JSONObject().put("directory", directory).put("title", title))
+    }
+
+    suspend fun archive(peerId: String, sessionId: String, directory: String) {
+        val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
+        PeerHttp.post(peer, "/clx/sync/session/$sessionId/archive", JSONObject().put("directory", directory))
+    }
+
+    suspend fun remove(peerId: String, sessionId: String, directory: String) {
+        val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
+        PeerHttp.post(peer, "/clx/sync/session/$sessionId/delete", JSONObject().put("directory", directory))
+    }
+
+    suspend fun setMemory(peerId: String, sessionId: String, on: Boolean) {
+        val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
+        PeerHttp.post(peer, "/clx/sync/session/$sessionId/memory", JSONObject().put("on", on))
+    }
+
+    suspend fun putMemoryFile(peer: Peer, rel: String, text: String) {
+        val files = JSONObject()
+        memoryFiles(peer).forEach { (k, v) -> files.put(k, if (k == rel) text else v) }
+        files.put(rel, text)
+        PeerHttp.post(peer, "/clx/sync/memory", JSONObject().put("files", files))
+    }
+
+    suspend fun memoryFiles(peer: Peer): Map<String, String> {
+        val resp = PeerHttp.get(peer, "/clx/sync/memory")
+        val obj = resp.optJSONObject("files") ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        obj.keys().forEach { k -> if (!obj.isNull(k)) out[k] = obj.optString(k, "") }
+        return out
+    }
+
+    /** The conversation as Markdown, the way a local chat is saved as a file. */
+    fun markdown(t: RemoteTranscript, you: String = "You", agent: String = "cl0udly", attached: String = "Attached"): String = buildString {
+        append("# ").append(t.title.ifBlank { "Chat" }).append("\n")
+        val time = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        var side: String? = null
+        t.messages.forEach { m ->
+            val body = m.parts.mapNotNull { p ->
+                when {
+                    p.type == "text" && p.text.isNotBlank() -> p.text.trim()
+                    p.type == "tool" && p.tool.isNotBlank() -> "> " + (p.tool + " " + p.title).trim()
+                    else -> null
+                }
+            }.joinToString("\n\n").ifBlank { return@forEach }
+            val who = if (m.role == "user") you else agent
+            if (who != side || m.role == "user") {
+                append("\n## ").append(who)
+                if (m.time > 0) append(", ").append(time.format(Date(m.time)))
+                append("\n")
+            }
+            side = who
+            append("\n").append(body).append("\n")
+        }
+    }
+
+    suspend fun export(ctx: Context, peerId: String, sessionId: String, directory: String): File = withContext(Dispatchers.IO) {
+        val t = transcript(peerId, sessionId, directory)
+        val dir = File(ctx.cacheDir, "view/chat").apply { deleteRecursively(); mkdirs() }
+        val name = t.title.replace(Regex("[^\\p{L}\\p{N} ._-]+"), " ").replace(Regex("\\s+"), " ").trim(' ', '.').take(60).ifBlank { "chat" }
+        File(dir, "$name.md").apply { writeText(markdown(t)) }
+    }
+
+    /** Brings the conversation to this phone: a new local chat seeded with what was said on the other phone. */
+    suspend fun handoffToLocal(ctx: Context, peerId: String, sessionId: String, directory: String): Session {
+        val t = transcript(peerId, sessionId, directory)
+        val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId }
+        val source = peer?.let { p -> p.label.ifBlank { p.codename } }?.ifBlank { "a paired phone" } ?: "a paired phone"
+        val context = contextOf(t)
+        val local = Graph.chats.createSession(CHAT_DIR)
+        val text = "Continuation of a conversation from $source:\n\n$context\n\n---\nContinue this conversation from where it stopped."
+        Graph.chats.send(ctx, local.id, text, emptyList())
+        return local
+    }
+
+    private fun contextOf(t: RemoteTranscript, max: Int = 14000): String {
+        val lines = t.messages.mapNotNull { m ->
+            val text = m.parts.filter { it.type == "text" }.map { it.text }.filter { it.isNotBlank() }.joinToString("\n").trim()
+            if (text.isBlank()) null else (if (m.role == "user") "User: " else "Assistant: ") + text.take(1500)
+        }
+        val kept = ArrayDeque<String>()
+        var total = 0
+        for (line in lines.takeLast(40).asReversed()) {
+            if (total + line.length > max) break
+            kept.addFirst(line)
+            total += line.length + 2
+        }
+        return kept.joinToString("\n\n")
     }
 
     fun localCodename(): String = Graph.prefs.deviceCodename.ifBlank { Graph.prefs.userName.ifBlank { Build.MODEL ?: "Phone" } }

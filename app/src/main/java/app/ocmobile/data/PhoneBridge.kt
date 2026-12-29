@@ -352,15 +352,19 @@ object PhoneBridge {
             },
             Tool(AppControl.SHOW, "Show a setting in the chat", "Show the user one of cl0udly's settings with its live switch, or a button to one of its screens, right in the chat. For \"where is…\" and \"how do I turn on…\".",
                 schema(listOf("what"), "what" to ("string" to "The setting's id or the screen's name"))) { a -> AppControl.show(a.s("what") ?: error("what is required")) },
-            Tool("schedule_task", "Schedule a task", "Create or update a scheduled task on the phone: at the chosen time cl0udly starts by itself, opens a new chat (in directory) and sends prompt to the agent. Use this whenever the user asks to run something later, every day or every week, or to change an existing scheduled task. Work out the prompt with the user first so the run knows exactly what to do. Pass id to change an existing task; use hour+minute or in_minutes; day for weekly uses Calendar.DAY_OF_WEEK (1 = Sunday … 7 = Saturday).",
+            Tool("schedule_task", "Schedule a task", "Create or update a scheduled task on this phone or on a paired phone: at the chosen time cl0udly starts by itself, opens a new chat (in directory) and sends prompt to the agent; with device set, this phone sends the prompt to that paired phone at the chosen time instead. Use this whenever the user asks to run something later, every day, every week, every few hours, on another phone, or to change an existing scheduled task. Work out the prompt with the user first so the run knows exactly what to do. Pass id to change an existing task; use hour+minute or in_minutes; repeat is once, daily, weekly (day or days, Calendar.DAY_OF_WEEK: 1 = Sunday … 7 = Saturday) or interval (every_hours).",
                 schema(listOf("prompt"), "prompt" to ("string" to "Message to send when the task runs: complete instructions for that future run"),
                     "hour" to ("integer" to "Hour of the day, 0-23 (with minute)"), "minute" to ("integer" to "Minute of the hour, 0-59"),
                     "in_minutes" to ("integer" to "Run this many minutes from now instead of hour/minute (1-1440)"),
-                    "repeat" to ("string" to "once (default), daily or weekly"), "day" to ("integer" to "For weekly: day of week, 1 = Sunday … 7 = Saturday"),
+                    "repeat" to ("string" to "once (default), daily, weekly or interval (every N hours)"),
+                    "day" to ("integer" to "For weekly: day of week, 1 = Sunday … 7 = Saturday"),
+                    "days" to ("string" to "For weekly with more than one day: comma-separated days 1 = Sunday … 7 = Saturday, e.g. 2,4,6"),
+                    "every_hours" to ("integer" to "For interval: run every this many hours (1-720)"),
+                    "device" to ("string" to "Paired phone id, name or codename from remote_devices to run the task on; blank = this phone, omit to keep"),
                     "title" to ("string" to "Short name (default: start of the prompt)"),
                     "directory" to ("string" to "Absolute folder for the chat opened by the task (default /root/chats)"),
                     "id" to ("string" to "Existing task id to update instead of creating a new one"))) { a -> scheduleTask(a) },
-            Tool("list_scheduled_tasks", "List scheduled tasks", "List the phone's scheduled tasks: id, title, time, repeat/day, whether enabled, next time it runs, folder and prompt. Call it before changing or cancelling one when you don't know its id.", schema()) {
+            Tool("list_scheduled_tasks", "List scheduled tasks", "List this phone's scheduled tasks: id, title, time or interval, repeat/days, target device, whether enabled, next time it runs, last result, folder and prompt. Call it before changing or cancelling one when you don't know its id.", schema()) {
                 val list = Scheduler.tasks.value
                 if (list.isEmpty()) "No scheduled tasks." else list.joinToString("\n") { describeTask(it) }
             },
@@ -503,14 +507,19 @@ object PhoneBridge {
 
     private fun describeTask(t: ScheduledTask): String {
         val time = String.format(Locale.US, "%02d:%02d", t.hour, t.minute)
-        val whenPart = when {
-            t.repeat == "weekly" -> "weekly on ${dayLabel(t.day)} at $time"
-            t.repeat == "daily" -> "daily at $time"
+        val whenPart = when (t.repeat) {
+            "weekly" -> "weekly on " + t.daySet().sortedBy { (it + 5) % 7 }.joinToString(", ") { dayLabel(it) } + " at $time"
+            "daily" -> "daily at $time"
+            "interval" -> "every ${t.hours.takeIf { it > 0 } ?: 1} hours"
             else -> "once at $time"
         }
         val next = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(Scheduler.nextTime(t)))
+        val device = t.device.takeIf { it.isNotBlank() }?.let { id ->
+            PairedPhones.peers.value.firstOrNull { it.id == id }?.let { it.label.ifBlank { it.codename } } ?: id
+        } ?: "this phone"
         val enabled = if (t.enabled) "enabled" else "disabled"
-        return "${t.id} | ${t.title} | $whenPart | next: $next | $enabled | dir: ${t.directory}\nprompt: ${t.prompt}"
+        val status = t.lastStatus.takeIf { it.isNotBlank() }?.let { " | last: $it" }.orEmpty()
+        return "${t.id} | ${t.title} | $whenPart | device: $device | next: $next | $enabled | dir: ${t.directory}$status\nprompt: ${t.prompt}"
     }
 
     private suspend fun scheduleTask(a: JsonObject): String {
@@ -520,12 +529,12 @@ object PhoneBridge {
         val existing = if (id.isNotEmpty()) Scheduler.tasks.value.firstOrNull { it.id == id } ?: error("No scheduled task with id $id") else null
 
         val repeat = (a.s("repeat") ?: existing?.repeat ?: "once").lowercase().let {
-            if (it !in setOf("once", "daily", "weekly")) error("repeat must be once, daily or weekly") else it
+            if (it !in setOf("once", "daily", "weekly", "interval")) error("repeat must be once, daily, weekly or interval") else it
         }
         val now = Calendar.getInstance()
         val inMinutes = a.i("in_minutes")
-        var hour = a.i("hour") ?: existing?.hour ?: error("hour is required (0-23), or use in_minutes")
-        var minute = a.i("minute") ?: existing?.minute ?: if (inMinutes != null) 0 else error("minute is required (0-59), or use in_minutes")
+        var hour = a.i("hour") ?: existing?.hour ?: if (repeat == "interval") now.get(Calendar.HOUR_OF_DAY) else error("hour is required (0-23), or use in_minutes")
+        var minute = a.i("minute") ?: existing?.minute ?: if (inMinutes != null || repeat == "interval") 0 else error("minute is required (0-59), or use in_minutes")
         if (inMinutes != null) {
             if (inMinutes !in 1..1440) error("in_minutes must be between 1 and 1440")
             val target = Calendar.getInstance().apply { add(Calendar.MINUTE, inMinutes) }
@@ -534,12 +543,36 @@ object PhoneBridge {
         }
         if (hour !in 0..23) error("hour must be 0-23")
         if (minute !in 0..59) error("minute must be 0-59")
-        var day = a.i("day") ?: existing?.day ?: 0
+        val dayArg = a.i("day")
+        val daysArg = a.s("days")
+        if (dayArg != null && dayArg !in 1..7) error("day must be 1 (Sunday) to 7 (Saturday)")
+        val daysList = if (daysArg != null) daysArg.split(',').map { it.trim() }.filter { it.isNotEmpty() }.also { list ->
+            if (list.isEmpty()) error("days must list at least one day from 1 (Sunday) to 7 (Saturday)")
+            if (list.any { it.toIntOrNull() !in 1..7 }) error("days must have numbers from 1 (Sunday) to 7 (Saturday)")
+        }.map { it.toInt() }.distinct().sortedBy { (it + 5) % 7 } else emptyList()
+        var day = 0
+        var days = ""
         if (repeat == "weekly") {
-            if (day == 0 && inMinutes != null) day = Calendar.getInstance().apply { add(Calendar.MINUTE, inMinutes) }.get(Calendar.DAY_OF_WEEK)
-            if (day == 0) day = now.get(Calendar.DAY_OF_WEEK)
-            if (day !in 1..7) error("day must be 1 (Sunday) to 7 (Saturday)")
-        } else day = 0
+            val chosen = when {
+                daysList.isNotEmpty() -> daysList
+                dayArg != null -> listOf(dayArg)
+                existing != null && existing.repeat == "weekly" -> existing.daySet().sortedBy { (it + 5) % 7 }
+                inMinutes != null -> listOf(Calendar.getInstance().apply { add(Calendar.MINUTE, inMinutes) }.get(Calendar.DAY_OF_WEEK))
+                else -> listOf(now.get(Calendar.DAY_OF_WEEK))
+            }
+            day = chosen.first()
+            days = if (chosen.size > 1) chosen.joinToString(",") else ""
+        }
+        val everyHours = (a.i("every_hours") ?: existing?.hours)?.takeIf { it > 0 } ?: 0
+        if (repeat == "interval" && everyHours !in 1..720) error("every_hours must be between 1 and 720 for an interval task")
+        val deviceArg = a.s("device")
+        val device = when {
+            deviceArg == null -> existing?.device.orEmpty()
+            deviceArg.isBlank() -> ""
+            else -> PairedPhones.peers.value.firstOrNull {
+                it.id == deviceArg || it.label.equals(deviceArg, true) || it.codename.equals(deviceArg, true)
+            }?.id ?: error("No paired phone matched \"$deviceArg\". Use remote_devices to see them.")
+        }
 
         // an "in N minutes" task that is due once needs its exact target kept even across midnight
         val directory = a.s("directory")?.trim()?.takeIf { it.isNotEmpty() }
@@ -559,6 +592,10 @@ object PhoneBridge {
             enabled = existing?.enabled ?: true,
             lastRun = existing?.lastRun ?: 0,
             day = day,
+            days = days,
+            hours = if (repeat == "interval") everyHours else 0,
+            device = device,
+            lastStatus = existing?.lastStatus.orEmpty(),
         )
         Scheduler.upsert(ctx, task)
         return (if (existing != null) "Updated scheduled task. " else "Scheduled task created. ") + describeTask(task)

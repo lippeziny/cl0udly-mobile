@@ -224,7 +224,7 @@ object RemoteShare {
         val headers = lines.drop(1).mapNotNull { l ->
             l.indexOf(':').takeIf { it > 0 }?.let { l.substring(0, it).trim().lowercase() to l.substring(it + 1).trim() }
         }.toMap()
-        val len = (headers["content-length"]?.toIntOrNull() ?: 0).coerceIn(0, 4 * 1024 * 1024)
+        val len = (headers["content-length"]?.toIntOrNull() ?: 0).coerceIn(0, 48 * 1024 * 1024)
         val body = ByteArray(len).also { buf ->
             var off = 0
             while (off < len) {
