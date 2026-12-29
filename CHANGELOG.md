@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.26-beta.1](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.25...v0.0.26-beta.1) (2026-12-29)
+
+
+### Features
+
+* **report:** shake-to-report screen, beta release channel, steady per-chat WARP lanes ([7031362](https://github.com/lippeziny/cl0udly-mobile/commit/7031362387f42620a47eb3cff94b6b3d73880533))
+
 ## [0.0.25](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.24...v0.0.25) (2026-12-29)
 
 
