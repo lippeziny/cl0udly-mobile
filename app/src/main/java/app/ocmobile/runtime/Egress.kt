@@ -322,7 +322,7 @@ object Egress {
         var clean: Boolean? = null
         var failMsg = ""
         var lastIp = before.ip.trim()
-        if (rotate && chat.isNotBlank()) EgressLimit.onLimit()
+        if (rotate && chat.isNotBlank()) EgressLimit.onLimit(EgressLimit.MAIN)
         for (attempt in 1..MAX_TRIES) {
             val doRotate = rotate || attempt > 1
             _state.update {
@@ -414,7 +414,7 @@ object Egress {
                     message = when (clean) { true -> "clean"; false -> "limit"; else -> "" },
                 )
             }
-            if (clean != false) EgressLimit.onClean(_state.value.ip, now)
+            if (clean != false) EgressLimit.onClean(_state.value.ip, EgressLimit.MAIN, now)
             if (clean != true) addLog("route ready: ${_state.value.ip} ${_state.value.loc}".trim())
             else addLog("clean IP ${_state.value.ip} ${_state.value.loc} ${_state.value.backend}".trim())
             saveCache()
@@ -497,6 +497,8 @@ object Egress {
     suspend fun rotateLane(index: Int, chat: String = ""): Boolean = mutex.withLock {
         withContext(Dispatchers.IO) {
             if (Graph.prefs.egressPreset != "warp" || index !in 1..CHAT_LANES) return@withContext false
+            // the limit that asked for this swap counts against the lane's own IP, not the main route's
+            if (chat.isNotBlank()) EgressLimit.onLimit(EgressLimit.laneKey(index))
             val old = _state.value.lanes.firstOrNull { it.index == index }
             val oldKey = old?.ip?.takeIf { it.isNotBlank() }?.let { ipKey(it) }
             repeat(2) {
@@ -536,6 +538,7 @@ object Egress {
         val port = parseProxyUrl(url)?.second ?: cur?.port ?: 0
         val ok = rc == 0 && ip.isNotBlank() && port > 0
         setLane(Lane(index, port, if (ok) ip else "", if (ok) loc else "", ok))
+        if (ok) EgressLimit.onClean(ip, EgressLimit.laneKey(index))
         addLog(if (ok) "lane $index: exit $ip $loc".trim() else "lane $index: could not come up")
         return ok
     }

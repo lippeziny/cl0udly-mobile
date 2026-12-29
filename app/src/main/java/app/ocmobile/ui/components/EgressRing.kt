@@ -27,49 +27,55 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.ocmobile.Graph
 import app.ocmobile.data.I18n
+import app.ocmobile.data.LaneRouter
 import app.ocmobile.runtime.Egress
 import app.ocmobile.runtime.EgressLimit
 import app.ocmobile.ui.Nav
 import app.ocmobile.ui.Route
-import app.ocmobile.ui.theme.Ic
 import app.ocmobile.ui.theme.Oc
 import app.ocmobile.ui.theme.rememberMotionEnabled
 import kotlinx.coroutines.delay
 
 /**
- * Estimated free-model limit for the current exit IP: fills over time toward 100 %, blinks when
- * the limit hits, shows a small check while the IP answered cleanly. Tap opens the New IP screen.
+ * Estimated free-model limit for the exit IP that belongs to the open chat: the chat's own lane when
+ * per-chat IPs are on, the main route otherwise. Fills toward 100 % and its percent can climb past
+ * 100 % (for example 110 %) when the IP outlives the forecast; when the limit hits, the IP rotates
+ * and the new one starts again at 0 %. Tap opens the New IP screen.
  */
 @Composable
-fun EgressRing(nav: Nav, bare: Boolean = false) {
+fun EgressRing(nav: Nav, bare: Boolean = false, sessionId: String? = null) {
     val eg by Egress.state.collectAsState()
-    val limit by EgressLimit.state.collectAsState()
+    val tracks by EgressLimit.state.collectAsState()
     val preset = if (eg.preset != "off") eg.preset else Graph.prefs.egressPreset
     if (preset == "off") return
     val c = Oc.c
+    val lane = if (sessionId.isNullOrBlank()) 0 else LaneRouter.laneOf(sessionId)
+    val key = if (lane > 0) EgressLimit.laneKey(lane) else EgressLimit.MAIN
+    val limit = tracks[key] ?: EgressLimit.Track()
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(limit.limited, limit.ip, limit.startedAt) {
+    LaunchedEffect(key, limit.limited, limit.ip, limit.startedAt) {
         while (true) {
             now = System.currentTimeMillis()
             delay(500)
         }
     }
     val limited = limit.limited
-    val busy = eg.phase == "rotating" || eg.phase == "starting" || eg.phase == "verifying"
-    val errored = eg.phase == "error"
-    val prog = when {
-        limited -> 1f
-        busy || errored -> 0f
-        else -> limit.progress(now)
-    }
+    val onMain = key == EgressLimit.MAIN
+    val busy = onMain && (eg.phase == "rotating" || eg.phase == "starting" || eg.phase == "verifying")
+    val errored = onMain && eg.phase == "error"
+    val ratio = if (busy || errored) 0f else limit.ratio(now)
+    val prog = ratio.coerceIn(0f, 1f)
+    val pct = limit.percent(now)
     val col = when {
         limited -> if (busy) c.warn else c.danger
         errored || busy -> c.textDim
-        prog >= 0.9f -> c.danger
-        prog >= 0.7f -> c.warn
+        ratio >= 0.9f -> c.danger
+        ratio >= 0.7f -> c.warn
         else -> c.accent
     }
     val pulse = if (rememberMotionEnabled()) rememberInfiniteTransition(label = "egress_pulse")
@@ -81,10 +87,17 @@ fun EgressRing(nav: Nav, bare: Boolean = false) {
         errored -> 0.35f
         else -> 1f
     }
-    val showCheck = !limited && !busy && !errored && eg.clean == true
     val cloudLook = Oc.look.id == "kimi" || Oc.look.id == "cloud"
-    val ring = if (Oc.look.id == "hairline") 20.dp else 22.dp
-    val stroke = if (Oc.look.id == "hairline") 1.5.dp else 2.5.dp
+    val ring = when {
+        Oc.look.id == "hairline" -> 31.dp
+        cloudLook -> 38.dp
+        else -> 34.dp
+    }
+    val stroke = when {
+        Oc.look.id == "hairline" -> 1.5.dp
+        cloudLook -> 2.8.dp
+        else -> 2.5.dp
+    }
     Box(
         Modifier
             .size(if (cloudLook) 48.dp else 44.dp)
@@ -94,7 +107,7 @@ fun EgressRing(nav: Nav, bare: Boolean = false) {
                 else Modifier
             )
             .tap(onClick = { nav.push(Route.Egress) })
-            .semantics { contentDescription = I18n.t("IP limit") },
+            .semantics { contentDescription = I18n.t("IP limit") + " $pct%" },
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.size(ring)) {
@@ -106,7 +119,7 @@ fun EgressRing(nav: Nav, bare: Boolean = false) {
                 drawArc(
                     col.copy(alpha = alpha),
                     -90f,
-                    360f * prog.coerceIn(0f, 1f),
+                    360f * prog,
                     false,
                     topLeft = Offset((size.width - d) / 2f + w / 2f, (size.height - d) / 2f + w / 2f),
                     size = Size(d - w, d - w),
@@ -117,6 +130,18 @@ fun EgressRing(nav: Nav, bare: Boolean = false) {
                 drawCircle(col.copy(alpha = alpha), w / 2f, Offset(size.width / 2f, w / 2f))
             }
         }
-        if (showCheck) Ico(Ic.Check, tint = col, size = 12.dp)
+        Txt(
+            "$pct%",
+            size = when {
+                Oc.look.id == "hairline" -> 8.sp
+                cloudLook -> 10.sp
+                pct >= 100 -> 8.sp
+                else -> 9.sp
+            },
+            color = col.copy(alpha = alpha),
+            weight = FontWeight.Medium,
+            maxLines = 1,
+            raw = true,
+        )
     }
 }
