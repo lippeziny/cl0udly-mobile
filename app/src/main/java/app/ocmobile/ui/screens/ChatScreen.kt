@@ -534,7 +534,7 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                     if (megaLive) app.ocmobile.ui.mega.MegaPauseButton(id) else app.ocmobile.ui.components.UsageRing(chat, nav, bare = joined)
-                    app.ocmobile.ui.components.EgressRing(nav, bare = joined)
+                    app.ocmobile.ui.components.EgressRing(nav, bare = joined, sessionId = id)
                     if (!incognito) {
                         // no title over the chat: rename, pin, memory, changes, fork, compact, archive and delete live here
                         Box {
