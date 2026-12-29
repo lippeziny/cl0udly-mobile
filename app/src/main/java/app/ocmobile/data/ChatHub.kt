@@ -598,6 +598,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         Rewind.undone.remove(sessionId)
         if (!internal) { resent.remove(sessionId); ChatModels.sent(sessionId); continued.remove(sessionId); shrunk.remove(sessionId); resumed.remove(sessionId); hopped.remove(sessionId); rotateTried.remove(sessionId) }
         val typed = text
+        val wasStalled = stalled.value[sessionId] != null
         stalled.update { it - sessionId }
         lastError.remove(sessionId)
         // a Mega search: the risk notice on the first one, its instructions and web rules on every message
@@ -605,6 +606,16 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         // the bubble first, in the same frame the input empties: the rules below may wait on the network
         val localId = if (keepParts.isEmpty()) chat(sessionId).addLocalUser(mega?.text ?: text, atts) else null
         val dir = session(sessionId)?.directory
+        // sending again after "the reply didn't start": the orphan user message the server kept for the lost
+        // attempt is taken out first, so the chat does not end up with the same message twice
+        if (wasStalled && !internal && dir != null) runCatching {
+            val all = api.statuses(dir)
+            val quiet = all[sessionId]?.str("type").let { it == null || it == "idle" }
+            if (quiet) api.messages(sessionId, dir, 2).lastOrNull()?.takeIf { it.info.isUser }?.let { orphan ->
+                api.deleteMessage(sessionId, dir, orphan.info.id)
+                chat(sessionId).load()
+            }
+        }
         // a limit or an overloaded provider keeps OpenCode retrying the old model for hours, and a new message
         // would wait behind it: stop the retries so the message goes out now, with the model picked for it
         if (statuses.value[sessionId] == "retry") {
@@ -657,13 +668,27 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             // anonymous chat: tell the agent not to remember anything from it
             val anon = if (isIncognito(sessionId)) "This is an anonymous chat. Do not save anything from it to memory, notes or files outside the task." else null // i18n-ignore
             val memory = if (prefs.memoryOn(sessionId) && !Graph.devices.isRemote) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Memory.systemBlock() } else null
-            api.promptAsync(
-                sessionId, dir, parts, mega?.provider ?: prefs.providerId, mega?.model ?: prefs.modelId, prefs.agent, if (mega?.model != null) "" else prefs.variant,
-                listOfNotNull(Persona.instruction().takeUnless { Instructions.replacesPersona() }, Instructions.block(), app.ocmobile.runtime.Toolbox.instruction(), AppControl.INSTRUCTION.takeIf { PhoneBridge.appTools() }, team, anon, memory, mega?.system, space?.let(::workspaceInstruction), PLAN_INSTRUCTION, NARRATE_INSTRUCTION, SECTIONS_INSTRUCTION.takeIf { prefs.replyCards }, app.ocmobile.ui.components.NextSteps.INSTRUCTION.takeIf { prefs.nextSteps && !internal }, ASK_INSTRUCTION, Plot.INSTRUCTION, app.ocmobile.ui.components.Charts.INSTRUCTION).joinToString("\n\n").ifBlank { null },
-            )
+            // the turn that just finished is still closing on the server for a moment: a prompt sent in that
+            // window is stored, but its loop never starts (the server's runner waits for the old one instead)
+            val lastReply = chat(sessionId).messages.lastOrNull { !it.info.isUser }
+            val closing = lastReply?.info?.finish
+            val justFinished = (lastReply?.info?.time?.completed ?: 0L).let { it > 0 && System.currentTimeMillis() - it < 6_000L }
+            if (statuses.value[sessionId] == "busy" && justFinished && closing != null && closing != "tool-calls" && closing != "unknown") {
+                kotlinx.coroutines.withTimeoutOrNull(4_000) { statuses.first { it[sessionId] == null } }
+                kotlinx.coroutines.delay(120)
+            }
+            val ask: suspend () -> Unit = {
+                api.promptAsync(
+                    sessionId, dir, parts, mega?.provider ?: prefs.providerId, mega?.model ?: prefs.modelId, prefs.agent, if (mega?.model != null) "" else prefs.variant,
+                    listOfNotNull(Persona.instruction().takeUnless { Instructions.replacesPersona() }, Instructions.block(), app.ocmobile.runtime.Toolbox.instruction(), AppControl.INSTRUCTION.takeIf { PhoneBridge.appTools() }, team, anon, memory, mega?.system, space?.let(::workspaceInstruction), PLAN_INSTRUCTION, NARRATE_INSTRUCTION, SECTIONS_INSTRUCTION.takeIf { prefs.replyCards }, app.ocmobile.ui.components.NextSteps.INSTRUCTION.takeIf { prefs.nextSteps && !internal }, ASK_INSTRUCTION, Plot.INSTRUCTION, app.ocmobile.ui.components.Charts.INSTRUCTION).joinToString("\n\n").ifBlank { null },
+                )
+            }
+            // counted before the server has the message: a very fast reply must still count as started
+            val replies = chat(sessionId).messages.count { !it.info.isUser }
+            val epoch = startEpoch.merge(sessionId, 1L, Long::plus) ?: 1L
+            ask()
             if (!internal || sessionId in resent || hopped.containsKey(sessionId)) {
-                val replies = chat(sessionId).messages.count { !it.info.isUser }
-                Graph.scope.launch { watchStart(sessionId, dir, replies, typed, atts) }
+                Graph.scope.launch { runCatching { watchStart(sessionId, dir, replies, typed, atts, ask, epoch) } }
                 Graph.scope.launch { watchSilence(sessionId, replies) }
             }
         } catch (e: Exception) {
@@ -677,24 +702,53 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * a model that fails before it answers) used to leave an empty black chat. Twice it asks the server itself,
      * and if there is still nothing, the chat says so and offers to send the message again.
      */
-    private suspend fun watchStart(id: String, dir: String?, repliesBefore: Int, typed: String, atts: List<Attachment>) {
+    private suspend fun watchStart(id: String, dir: String?, repliesBefore: Int, typed: String, atts: List<Attachment>, ask: suspend () -> Unit, epoch: Long) {
         fun started() = statuses.value.containsKey(id) || chat(id).messages.count { !it.info.isUser } > repliesBefore
-        for (wait in listOf(8_000L, 17_000L)) {
+        fun current() = (startEpoch[id] ?: 0L) == epoch
+        var healed = false
+        var reasked = false
+        val waits = listOf(3_500L, 8_000L, 17_000L)
+        for ((round, wait) in waits.withIndex()) {
             // an error before any reply ends the wait at once: the card instead of a blank chat and a toast
-            kotlinx.coroutines.withTimeoutOrNull(wait) { while (!(lastError.containsKey(id) && !statuses.value.containsKey(id))) kotlinx.coroutines.delay(500) }
-            if (stoppedByHand(id)) return
+            kotlinx.coroutines.withTimeoutOrNull(wait) {
+                while (current() && !(lastError.containsKey(id) && !statuses.value.containsKey(id)) && !started() && !stoppedByHand(id)) kotlinx.coroutines.delay(400)
+            }
+            if (!current() || stoppedByHand(id)) return
             if (lastError.containsKey(id) && chat(id).messages.count { !it.info.isUser } <= repliesBefore) break
             if (started()) return
-            runCatching { api.statuses(dir)[id]?.str("type")?.takeIf { it != "idle" }?.let { t -> statuses.update { it + (id to t) } } }
+            // ask the server itself: the event stream may have missed the start
+            val all = runCatching { api.statuses(dir) }.getOrNull()
+            val type = all?.get(id)?.str("type")
+            if (type != null && type != "idle") { statuses.update { it + (id to type) }; return }
+            val last = runCatching { api.messages(id, dir, 2).lastOrNull()?.info }.getOrNull()
             runCatching { chat(id).load() }
+            if (!current() || stoppedByHand(id)) return
             if (started()) return
+            if (all != null && last != null && !Graph.devices.isRemote && round >= 1) {
+                if (last.isUser && !healed) {
+                    // the server stored the message while the last turn's loop was closing and never ran it:
+                    // take the stranded message out and send it again by itself
+                    healed = true
+                    val ok = runCatching { api.deleteMessage(id, dir, last.id); chat(id).load(); ask() }.isSuccess
+                    if (ok) continue else healed = false
+                } else if (!last.isUser && !reasked && !healed && round == waits.lastIndex) {
+                    // the prompt never became a message: it went out once already, send it once more
+                    reasked = true
+                    val ok = runCatching { ask() }.isSuccess
+                    if (ok) continue else reasked = false
+                }
+            }
         }
+        if (!current() || stoppedByHand(id)) return
         if (resend(id, dir, typed, atts)) return
         stalled.update { it + (id to Stall(typed, atts, lastError[id])) }
     }
 
     /** Chats whose last message was already sent a second time by the app. */
     private val resent = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /** Bumped on every send: an older start watch must not heal, resend or report over a newer message. */
+    private val startEpoch = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /**
      * The server was reloading or its first load was cut off, and the message died in it: that is nobody's fault but
