@@ -389,7 +389,7 @@ fun InstructionsScreen(nav: Nav) {
                             val text = editText?.takeIf { it.first == s.id }?.second ?: s.text
                             app.ocmobile.ui.components.OcTextField(
                                 text, { setText(s.id, it) },
-                                placeholder = "Paste a prompt or write your own. For example: answer briefly, in Russian, explain code step by step", singleLine = false, minLines = 8,
+                                placeholder = "Paste a prompt or write your own. For example: answer briefly, in Russian, explain code step by step", singleLine = false, minLines = 8, maxLines = 12,
                             )
                             // how big it is: every message carries it, so a long set costs tokens each time
                             Txt(

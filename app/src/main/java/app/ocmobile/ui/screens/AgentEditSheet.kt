@@ -53,21 +53,24 @@ fun AgentEditSheet(name: String?, onDone: () -> Unit) {
     }
     val modelName = model.takeIf { it.contains('/') }?.let { k -> Graph.catalog.model(k.substringBefore('/'), k.substringAfter('/'))?.name ?: k.substringAfter('/') }
     OcSheet(onDone, if (name == null) "New agent" else name.replaceFirstChar { it.uppercase() }, skipHalf = false) {
-        Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 28.dp).heightIn(max = 660.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (name == null) OcTextField(title, { title = it }, placeholder = "Name, e.g. reviewer")
-            OcTextField(description, { description = it }, placeholder = "What it's for (shown in the agent list)")
-            SettingsGroup {
-                SettingsRow("Model", subtitle = modelName ?: "The one picked in the chat", icon = Ic.Sparkle, chevron = true, onClick = { picking = true })
+        val slug = AgentSettings.slug(title)
+        // the Save button stays put under the scroll: a long prompt can't push it out of reach
+        Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 28.dp).heightIn(max = 660.dp)) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (name == null) OcTextField(title, { title = it }, placeholder = "Name, e.g. reviewer")
+                OcTextField(description, { description = it }, placeholder = "What it's for (shown in the agent list)")
+                SettingsGroup {
+                    SettingsRow("Model", subtitle = modelName ?: "The one picked in the chat", icon = Ic.Sparkle, chevron = true, onClick = { picking = true })
+                }
+                Txt("Instructions", size = 15.sp, color = c.textDim)
+                OcTextField(prompt, { prompt = it }, placeholder = "How it should work, added to OpenCode's own prompt", singleLine = false, minLines = 4, maxLines = 10)
+                OcTextField(temperature, { temperature = it.filter { ch -> ch.isDigit() || ch == '.' }.take(4) }, placeholder = "Temperature 0–2 (empty: the model's default)", keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal)
+                Txt("May do without asking", size = 15.sp, color = c.textDim)
+                Txt("Edit files", size = 14.sp); Segmented(PERMS, edit, { edit = it })
+                Txt("Run commands", size = 14.sp); Segmented(PERMS, bash, { bash = it })
+                Txt("Open web pages", size = 14.sp); Segmented(PERMS, web, { web = it })
+                Txt("\"Mode\" follows the chat's permission mode.", size = 13.sp, color = c.textDim)
             }
-            Txt("Instructions", size = 15.sp, color = c.textDim)
-            OcTextField(prompt, { prompt = it }, placeholder = "How it should work, added to OpenCode's own prompt", singleLine = false, minLines = 4)
-            OcTextField(temperature, { temperature = it.filter { ch -> ch.isDigit() || ch == '.' }.take(4) }, placeholder = "Temperature 0–2 (empty: the model's default)", keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal)
-            Txt("May do without asking", size = 15.sp, color = c.textDim)
-            Txt("Edit files", size = 14.sp); Segmented(PERMS, edit, { edit = it })
-            Txt("Run commands", size = 14.sp); Segmented(PERMS, bash, { bash = it })
-            Txt("Open web pages", size = 14.sp); Segmented(PERMS, web, { web = it })
-            Txt("\"Mode\" follows the chat's permission mode.", size = 13.sp, color = c.textDim)
-            val slug = AgentSettings.slug(title)
             Pill(if (busy) "Saving…" else "Save", {
                 busy = true
                 scope.launch {
@@ -76,7 +79,7 @@ fun AgentEditSheet(name: String?, onDone: () -> Unit) {
                         .onFailure { Graph.chats.toasts.tryEmit(it.message ?: "Couldn't save the agent") }
                     busy = false
                 }
-            }, enabled = !busy && slug.isNotBlank(), modifier = Modifier.padding(top = 4.dp))
+            }, enabled = !busy && slug.isNotBlank(), modifier = Modifier.padding(top = 12.dp))
         }
     }
     if (picking) ModelPicker({ picking = false }, allowChatModel = true) { pid, mid -> model = if (pid.isBlank()) "" else "$pid/$mid"; picking = false }

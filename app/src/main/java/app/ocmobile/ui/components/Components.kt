@@ -539,6 +539,8 @@ fun OcTextField(
     placeholder: String = "",
     singleLine: Boolean = true,
     minLines: Int = 1,
+    /** Most lines shown at once: past it the field scrolls by itself, so a long prompt doesn't bury what is below. */
+    maxLines: Int = Int.MAX_VALUE,
     password: Boolean = false,
     mono: Boolean = false,
     keyboardType: KeyboardType = KeyboardType.Text,
@@ -547,7 +549,7 @@ fun OcTextField(
     Box(modifier.fillMaxWidth().clip(Oc.round(20.dp)).background(c.surface).border(1.dp, c.border, Oc.round(20.dp)).padding(horizontal = 20.dp, vertical = 16.dp)) {
         if (value.isEmpty()) Txt(placeholder, size = 17.sp, color = c.textDim)
         BasicTextField(
-            value = value, onValueChange = onChange, singleLine = singleLine, minLines = minLines,
+            value = value, onValueChange = onChange, singleLine = singleLine, minLines = minLines, maxLines = maxLines.coerceAtLeast(minLines),
             textStyle = TextStyle(color = c.text, fontSize = 17.sp, fontFamily = if (mono) FontFamily.Monospace else Oc.body),
             cursorBrush = SolidColor(c.text),
             visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,

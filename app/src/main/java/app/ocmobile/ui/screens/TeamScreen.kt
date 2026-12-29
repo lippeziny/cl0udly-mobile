@@ -272,7 +272,7 @@ internal fun MemberDialog(old: Team.Member?, onDelete: (() -> Unit)?, onDismiss:
         Column {
             OcTextField(name, { name = it }, Modifier.fillMaxWidth(), placeholder = "Name, e.g. Reviewer")
             Spacer(Modifier.height(10.dp))
-            OcTextField(role, { role = it }, Modifier.fillMaxWidth(), placeholder = "What it does", singleLine = false, minLines = 2)
+            OcTextField(role, { role = it }, Modifier.fillMaxWidth(), placeholder = "What it does", singleLine = false, minLines = 2, maxLines = 8)
             Spacer(Modifier.height(6.dp))
             SettingsRow("Model", subtitle = modelName(provider, model), icon = Ic.Cpu, chevron = true, onClick = { picking = true })
             if (onDelete != null) SettingsRow("Remove", icon = Ic.Trash, titleColor = c.danger, onClick = onDelete)
