@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.24](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.23...v0.0.24) (2026-12-29)
+
+
+### Features
+
+* **egress:** per-chat limit tracking in the IP ring, with percent inside and values past 100% ([de77d35](https://github.com/lippeziny/cl0udly-mobile/commit/de77d35b0e8e97a48f80248fd977c6c8b14bbe8b))
+
 ## [0.0.23](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.22...v0.0.23) (2026-12-29)
 
 
