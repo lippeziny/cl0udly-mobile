@@ -52,6 +52,29 @@ data class RemoteTranscript(
     val messages: List<RemoteMessage>,
     val memoryEnabled: Boolean = true,
     val memoryOn: Boolean = true,
+    val agent: String = "",
+    val model: String = "",
+)
+
+data class RemoteAgent(val name: String, val description: String = "", val mode: String = "primary")
+
+data class RemoteModel(
+    val id: String, val name: String = "", val reasoning: Boolean = false,
+    val images: Boolean = true, val pdf: Boolean = false, val variants: List<String> = emptyList(),
+)
+
+data class RemoteProvider(val id: String, val name: String = "", val models: List<RemoteModel> = emptyList())
+
+data class RemoteCommand(val name: String, val description: String = "", val source: String = "")
+
+data class RemoteMeta(
+    val agents: List<RemoteAgent> = emptyList(),
+    val providers: List<RemoteProvider> = emptyList(),
+    val commands: List<RemoteCommand> = emptyList(),
+    val providerID: String = "",
+    val modelID: String = "",
+    val variant: String = "",
+    val agent: String = "",
 )
 
 private fun JSONObject.str(key: String): String = if (isNull(key)) "" else optString(key, "")
@@ -159,24 +182,61 @@ object RemoteChats {
             messages = messages,
             memoryEnabled = session.optBoolean("memoryEnabled", true),
             memoryOn = session.optBoolean("memoryOn", true),
+            agent = session.str("agent"),
+            model = session.str("model"),
         )
     }
 
     suspend fun prompt(
         peerId: String, sessionId: String, directory: String, text: String, agent: String? = null,
+        providerID: String? = null, modelID: String? = null, variant: String? = null,
         parts: JSONArray? = null, attachments: JSONArray? = null, timeoutMs: Int = 30_000,
     ) {
         val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
         val body = JSONObject().apply {
             put("directory", directory)
             put("text", text)
-            put("providerID", Graph.prefs.providerId)
-            put("modelID", Graph.prefs.modelId)
+            put("providerID", providerID?.takeIf { it.isNotBlank() } ?: Graph.prefs.providerId)
+            put("modelID", modelID?.takeIf { it.isNotBlank() } ?: Graph.prefs.modelId)
+            put("variant", variant ?: Graph.prefs.variant)
             if (!agent.isNullOrBlank()) put("agent", agent)
             if (parts != null && parts.length() > 0) put("parts", parts)
             if (attachments != null && attachments.length() > 0) put("attachments", attachments)
         }
         PeerHttp.post(peer, "/clx/sync/session/$sessionId/prompt", body, timeoutMs)
+    }
+
+    /** Agents (with sub-agents), models and their effort levels, commands and skills on a paired phone. */
+    suspend fun meta(peerId: String): RemoteMeta {
+        val peer = PairedPhones.peers.value.firstOrNull { it.id == peerId } ?: error("Phone not paired")
+        val o = PeerHttp.get(peer, "/clx/sync/meta", timeoutMs = 20_000)
+        val agents = o.optJSONArray("agents")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { a ->
+                    RemoteAgent(a.str("name"), a.str("description"), a.str("mode").ifBlank { "primary" })
+                }
+            }
+        }.orEmpty()
+        val providers = o.optJSONArray("providers")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i ->
+                val p = arr.optJSONObject(i) ?: return@mapNotNull null
+                val models = p.optJSONArray("models")?.let { ms ->
+                    (0 until ms.length()).mapNotNull { j ->
+                        val m = ms.optJSONObject(j) ?: return@mapNotNull null
+                        val vars = m.optJSONArray("variants")?.let { vs -> (0 until vs.length()).map { vs.optString(it) } }.orEmpty()
+                        RemoteModel(m.str("id"), m.str("name").ifBlank { m.str("id") }, m.optBoolean("reasoning"), m.optBoolean("images", true), m.optBoolean("pdf"), vars)
+                    }
+                }.orEmpty()
+                RemoteProvider(p.str("id"), p.str("name").ifBlank { p.str("id") }, models)
+            }
+        }.orEmpty()
+        val commands = o.optJSONArray("commands")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { c -> RemoteCommand(c.str("name"), c.str("description"), c.str("source")) }
+            }
+        }.orEmpty()
+        val d = o.optJSONObject("default")
+        return RemoteMeta(agents, providers, commands, d?.str("providerID").orEmpty(), d?.str("modelID").orEmpty(), d?.str("variant").orEmpty(), d?.str("agent").orEmpty())
     }
 
     private const val UPLOAD_EACH_MAX = 10 * 1024 * 1024L
@@ -189,18 +249,18 @@ object RemoteChats {
      */
     suspend fun promptWithAttachments(
         ctx: Context, peerId: String, sessionId: String, directory: String, text: String,
-        atts: List<Attachment>, agent: String? = null,
+        atts: List<Attachment>, agent: String? = null, providerID: String? = null, modelID: String? = null,
+        variant: String? = null, allowImages: Boolean = true, allowPdf: Boolean = false,
     ) {
         val parts = JSONArray()
         val uploads = JSONArray()
         if (atts.isNotEmpty()) withContext(Dispatchers.IO) {
-            val m = Graph.catalog.model(Graph.prefs.providerId, Graph.prefs.modelId)
             var total = 0L
             for (a in atts) {
                 val picture = a.isImage && a.mime != "image/svg+xml"
-                val pdf = a.mime == "application/pdf" && m?.capabilities?.input?.pdf == true
+                val pdf = a.mime == "application/pdf" && allowPdf
                 val size = runCatching { ctx.contentResolver.openAssetFileDescriptor(a.uri, "r")?.use { it.length } }.getOrNull() ?: -1L
-                if (picture && m?.supportsImages != false) {
+                if (picture && allowImages) {
                     parts.put(JSONObject(Attachments.toFilePart(ctx, a).toString()))
                     continue
                 }
@@ -229,7 +289,7 @@ object RemoteChats {
                 })
             }
         }
-        prompt(peerId, sessionId, directory, text, agent, parts, uploads, timeoutMs = 180_000)
+        prompt(peerId, sessionId, directory, text, agent, providerID, modelID, variant, parts, uploads, timeoutMs = 180_000)
     }
 
     suspend fun abort(peerId: String, sessionId: String, directory: String) {

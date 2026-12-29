@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -54,6 +55,7 @@ import app.ocmobile.data.CHAT_DIR
 import app.ocmobile.data.PairedPhones
 import app.ocmobile.data.RemoteChats
 import app.ocmobile.data.RemoteMessage
+import app.ocmobile.data.RemoteMeta
 import app.ocmobile.data.RemotePart
 import app.ocmobile.data.RemoteSession
 import app.ocmobile.ui.Nav
@@ -234,6 +236,17 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
     var tick by remember { mutableStateOf(0) }
     var memoryEnabled by remember { mutableStateOf(true) }
     var memoryOn by remember { mutableStateOf(true) }
+    var meta by remember { mutableStateOf<RemoteMeta?>(null) }
+    var agent by remember { mutableStateOf("") }
+    var providerID by remember { mutableStateOf("") }
+    var modelID by remember { mutableStateOf("") }
+    var variant by remember { mutableStateOf("") }
+    var agentInit by remember { mutableStateOf(false) }
+    var modelInit by remember { mutableStateOf(false) }
+    var pickAgent by remember { mutableStateOf(false) }
+    var pickModel by remember { mutableStateOf(false) }
+    var pickEffort by remember { mutableStateOf(false) }
+    var pickSkill by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -244,6 +257,20 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
     var memBusy by remember { mutableStateOf(false) }
     val atts = remember { mutableStateListOf<Attachment>() }
     val listState = rememberLazyListState()
+    val currentModel = meta?.providers?.firstOrNull { it.id == providerID }?.models?.firstOrNull { it.id == modelID }
+
+    LaunchedEffect(r.peerId) {
+        runCatching { RemoteChats.meta(r.peerId) }
+            .onSuccess { m ->
+                meta = m
+                if (agent.isBlank()) agent = m.agent
+                if (providerID.isBlank() && modelID.isBlank()) {
+                    providerID = m.providerID
+                    modelID = m.modelID
+                    if (!modelInit) variant = m.variant
+                }
+            }
+    }
 
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(5)) { uris ->
         uris.forEach { u -> runCatching { atts.add(Attachments.describe(ctx, u)) } }
@@ -267,6 +294,12 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
                 messages = t.messages
                 memoryEnabled = t.memoryEnabled
                 memoryOn = t.memoryOn
+                if (t.agent.isNotBlank() && !agentInit) { agent = t.agent; agentInit = true }
+                if (t.model.isNotBlank() && !modelInit) {
+                    val pid = t.model.substringBefore('/')
+                    val mid = if ('/' in t.model) t.model.substringAfter('/') else t.model
+                    if (pid.isNotBlank() && mid.isNotBlank()) { providerID = pid; modelID = mid; modelInit = true }
+                }
                 error = null
             } catch (e: Exception) {
                 error = e.message ?: "Can't reach that phone"
@@ -294,11 +327,18 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
         if ((text.isEmpty() && atts.isEmpty()) || sending) return
         val files = atts.toList()
         val had = input
+        val md = currentModel
         sending = true
         input = ""
         atts.clear()
         scope.launch {
-            runCatching { RemoteChats.promptWithAttachments(ctx, r.peerId, r.sessionId, directory.ifBlank { CHAT_DIR }, text, files) }
+            runCatching {
+                RemoteChats.promptWithAttachments(
+                    ctx, r.peerId, r.sessionId, directory.ifBlank { CHAT_DIR }, text, files,
+                    agent = agent.ifBlank { null }, providerID = providerID.ifBlank { null }, modelID = modelID.ifBlank { null },
+                    variant = variant, allowImages = md?.images ?: true, allowPdf = md?.pdf == true,
+                )
+            }
                 .onFailure {
                     error = it.message
                     input = had
@@ -371,6 +411,18 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
                 Txt("Working…", Modifier.padding(start = 6.dp), size = 13.sp, color = c.textDim)
             }
         }
+        if (meta != null) Row(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp).padding(bottom = 4.dp).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ToolChip(agent.ifBlank { "Agent" }) { pickAgent = true }
+            ToolChip((currentModel?.name ?: modelID.ifBlank { "Model" }).take(28)) { pickModel = true }
+            if (currentModel != null && (currentModel.variants.isNotEmpty() || currentModel.reasoning)) {
+                ToolChip("Effort: " + app.ocmobile.data.Levels.title(variant)) { pickEffort = true }
+            }
+            ToolChip("/ Skills") { pickSkill = true }
+        }
         if (atts.isNotEmpty()) Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -439,6 +491,7 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
                     RemoteChats.prompt(
                         r.peerId, r.sessionId, dir,
                         "Update my memory from this conversation: save what is lasting and worth remembering about me and my projects, briefly. Don't save what is already there.",
+                        agent = agent.ifBlank { null }, providerID = providerID.ifBlank { null }, modelID = modelID.ifBlank { null }, variant = variant,
                     )
                 }.onSuccess { tick++ }.onFailure { toast(ctx, it.message ?: "Couldn't send") }
             }
@@ -509,6 +562,88 @@ fun RemoteChatScreen(r: Route.RemoteChat, nav: Nav, open: () -> Unit) {
                 }
             }
         }
+    }
+    if (pickAgent) OcSheet({ pickAgent = false }, "Agent", skipHalf = false) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+            val all = meta?.agents.orEmpty()
+            val prim = all.filter { it.mode != "subagent" }
+            val subs = all.filter { it.mode == "subagent" }
+            if (prim.isEmpty()) Txt("No agents listed on that phone.", Modifier.padding(20.dp), size = 15.sp, color = c.textDim)
+            prim.forEach { a ->
+                PickAction(a.name.replaceFirstChar { it.uppercase() }, a.description, agent == a.name) { agent = a.name; pickAgent = false }
+            }
+            if (subs.isNotEmpty()) {
+                Txt("Sub-agents", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), size = 13.sp, color = c.textDim)
+                subs.forEach { a ->
+                    PickAction(a.name.replaceFirstChar { it.uppercase() }, a.description, agent == a.name) { agent = a.name; pickAgent = false }
+                }
+            }
+        }
+    }
+    if (pickModel) OcSheet({ pickModel = false }, "Model", skipHalf = false) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+            val provs = meta?.providers.orEmpty().filter { it.models.isNotEmpty() }
+            if (provs.isEmpty()) Txt("No models listed on that phone.", Modifier.padding(20.dp), size = 15.sp, color = c.textDim)
+            provs.forEach { p ->
+                Txt(p.name, Modifier.padding(horizontal = 20.dp, vertical = 8.dp), size = 13.sp, color = c.textDim)
+                p.models.forEach { m ->
+                    val sel = p.id == providerID && m.id == modelID
+                    PickAction(m.name, listOfNotNull(m.id.takeIf { it != m.name }, "thinking".takeIf { m.reasoning }, "images".takeIf { m.images }).joinToString(" · "), sel) {
+                        providerID = p.id
+                        modelID = m.id
+                        if (variant !in m.variants) variant = ""
+                        modelInit = true
+                        pickModel = false
+                    }
+                }
+            }
+        }
+    }
+    if (pickEffort) OcSheet({ pickEffort = false }, "Effort", skipHalf = false) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+            PickAction("Auto", "The provider's default", variant.isBlank()) { variant = ""; pickEffort = false }
+            currentModel?.variants.orEmpty().forEach { n ->
+                val lv = app.ocmobile.data.Levels.of(n)
+                PickAction(lv.title, lv.sub, variant == n) { variant = n; pickEffort = false }
+            }
+            Txt("Higher effort means more thorough responses, but takes longer and uses your limits faster.", Modifier.padding(20.dp), size = 14.sp, color = c.textDim)
+        }
+    }
+    if (pickSkill) OcSheet({ pickSkill = false }, "Skills and commands", skipHalf = false) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+            val cmds = meta?.commands.orEmpty()
+            if (cmds.isEmpty()) Txt("No skills or commands on that phone.", Modifier.padding(20.dp), size = 15.sp, color = c.textDim)
+            cmds.forEach { cmd ->
+                PickAction("/" + cmd.name, listOfNotNull(cmd.source.takeIf { it.isNotBlank() }, cmd.description.takeIf { it.isNotBlank() }).joinToString(" · "), false) {
+                    val base = input.trimEnd()
+                    input = (if (base.isBlank() || base.endsWith("\n")) "" else "$base ") + "/" + cmd.name + " "
+                    pickSkill = false
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolChip(label: String, onClick: () -> Unit) {
+    val c = Oc.c
+    Box(Modifier.clip(Oc.pill).background(c.surfaceHigh).tap(scale = 0.97f, onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp)) {
+        Txt(label, size = 13.sp, color = c.text, maxLines = 1)
+    }
+}
+
+@Composable
+private fun PickAction(title: String, subtitle: String, selected: Boolean, onClick: () -> Unit) {
+    val c = Oc.c
+    Row(
+        Modifier.fillMaxWidth().tap(scale = 0.98f, onClick = onClick).padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Txt(title, size = 17.sp, maxLines = 1)
+            if (subtitle.isNotBlank()) Txt(subtitle, size = 13.sp, color = c.textDim, maxLines = 2)
+        }
+        if (selected) Ico(Ic.Check, tint = c.link, size = 22.dp)
     }
 }
 

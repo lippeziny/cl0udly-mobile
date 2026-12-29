@@ -42,6 +42,10 @@ object RemoteSync {
             if (method != "POST") return null
             return runBlocking { handoff(parseBody(body) ?: return@runBlocking badRequest("invalid json")) }
         }
+        if (path == "/clx/sync/meta") {
+            if (method != "GET") return null
+            return runBlocking { meta() }
+        }
         if (path == "/clx/sync/memory") {
             return when (method) {
                 "GET" -> 200 to JSONObject().put("device", deviceJson()).put("files", memoryFiles())
@@ -236,8 +240,64 @@ object RemoteSync {
         }
     }
 
+    /** What a chat on the other phone can pick from: agents (with sub-agents), providers and models with their effort levels, commands and skills. */
+    private suspend fun meta(): Pair<Int, JSONObject> {
+        val api = localApi()
+        val agents = runCatching { api.agents() }.getOrDefault(emptyList()).filter { !it.hidden }
+            .sortedWith(compareBy({ it.mode == "subagent" }, { it.name }))
+        val providers = runCatching { api.connectedProviders() }.getOrNull()?.providers.orEmpty()
+            .filter { it.models.isNotEmpty() }.sortedBy { it.name.ifBlank { it.id } }
+        val commands = runCatching { api.commands() }.getOrDefault(emptyList())
+            .sortedWith(compareBy({ if (it.source == "skill") 0 else 1 }, { it.name }))
+        val agentsArr = JSONArray()
+        for (a in agents) agentsArr.put(JSONObject().apply {
+            put("name", a.name)
+            put("description", a.description.orEmpty())
+            put("mode", a.mode)
+        })
+        val provArr = JSONArray()
+        for (p in providers) {
+            val ms = JSONArray()
+            for (m in p.models.values.sortedBy { it.name.ifBlank { it.id } }) {
+                val levels = m.variantNames.sortedBy { n -> Levels.ALL.indexOfFirst { it.id == n }.let { if (it < 0) 99 else it } }
+                ms.put(JSONObject().apply {
+                    put("id", m.id)
+                    put("name", m.name.ifBlank { m.id })
+                    put("reasoning", m.reasoning)
+                    put("images", m.supportsImages)
+                    put("pdf", m.capabilities?.input?.pdf == true)
+                    put("variants", JSONArray().apply { levels.forEach { put(it) } })
+                })
+            }
+            provArr.put(JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name.ifBlank { p.id })
+                put("models", ms)
+            })
+        }
+        val cmdArr = JSONArray()
+        for (c in commands) cmdArr.put(JSONObject().apply {
+            put("name", c.name)
+            put("description", c.description.orEmpty())
+            put("source", c.source.orEmpty())
+            put("template", c.template.orEmpty())
+        })
+        val p = Graph.prefs
+        return 200 to JSONObject().apply {
+            put("agents", agentsArr)
+            put("providers", provArr)
+            put("commands", cmdArr)
+            put("default", JSONObject().apply {
+                put("providerID", p.providerId)
+                put("modelID", p.modelId)
+                put("variant", p.variant)
+                put("agent", p.agent)
+            })
+        }
+    }
+
     private suspend fun prompt(id: String, o: JSONObject): Pair<Int, JSONObject> {
-        val text = o.optString("text", "").trim()
+        val text = Graph.chats.expandSlash(o.optString("text", "").trim())
         val uploads = try {
             saveUploads(o.optJSONArray("attachments"))
         } catch (e: IllegalArgumentException) {
@@ -252,6 +312,7 @@ object RemoteSync {
         val provider = o.optString("providerID", "").trim().ifBlank { defaultProvider() }
         val model = o.optString("modelID", "").trim().ifBlank { defaultModel() }
         val agent = o.optString("agent", "").trim().ifBlank { "Jailbreak" }
+        val variant = if (o.has("variant")) o.optString("variant", "").trim() else Graph.prefs.variant
         val parts = buildJsonArray {
             if (text.isNotBlank()) add(buildJsonObject { put("type", "text"); put("text", text) })
             if (clientParts != null) for (i in 0 until clientParts.length()) {
@@ -281,7 +342,7 @@ object RemoteSync {
         }
         val p = Graph.prefs
         val system = if (p.memoryEnabled && p.memoryOn(id)) Memory.systemBlock() else null
-        localApi().promptAsync(id, dir, parts, provider, model, agent, p.variant, system)
+        localApi().promptAsync(id, dir, parts, provider, model, agent, variant, system)
         return 200 to JSONObject().put("ok", true)
     }
 
