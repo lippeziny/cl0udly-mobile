@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.0.23](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.22...v0.0.23) (2026-12-29)
+
+
+### Bug Fixes
+
+* **chat:** show the refusal when a model switch cannot start ([e3ff955](https://github.com/lippeziny/cl0udly-mobile/commit/e3ff955c90c7ee3a6d6ab7426595b9cbf4880de1))
+* **ui:** bound long prompt fields and pin Save in the agent sheet ([b2c2d5f](https://github.com/lippeziny/cl0udly-mobile/commit/b2c2d5f99c7eb409363c71eff20449920a34eab9))
+
+
+### Performance
+
+* cache lane map, hoist phone-control regexes; translate share notices ([b1460e7](https://github.com/lippeziny/cl0udly-mobile/commit/b1460e7c6a823bab9237c66022dd4d7d28cfa67f))
+
+
+### Continuous Integration
+
+* keep missing translations from blocking the unit tests ([bec177d](https://github.com/lippeziny/cl0udly-mobile/commit/bec177da7701afc33c443728b683cd6534220c32))
+
 ## [0.0.22](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.21...v0.0.22) (2026-12-29)
 
 
