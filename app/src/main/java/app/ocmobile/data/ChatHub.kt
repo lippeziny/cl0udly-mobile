@@ -685,9 +685,10 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             }
             // counted before the server has the message: a very fast reply must still count as started
             val replies = chat(sessionId).messages.count { !it.info.isUser }
+            val epoch = startEpoch.merge(sessionId, 1L, Long::plus) ?: 1L
             ask()
             if (!internal || sessionId in resent || hopped.containsKey(sessionId)) {
-                Graph.scope.launch { runCatching { watchStart(sessionId, dir, replies, typed, atts, ask) } }
+                Graph.scope.launch { runCatching { watchStart(sessionId, dir, replies, typed, atts, ask, epoch) } }
                 Graph.scope.launch { watchSilence(sessionId, replies) }
             }
         } catch (e: Exception) {
@@ -701,17 +702,18 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * a model that fails before it answers) used to leave an empty black chat. Twice it asks the server itself,
      * and if there is still nothing, the chat says so and offers to send the message again.
      */
-    private suspend fun watchStart(id: String, dir: String?, repliesBefore: Int, typed: String, atts: List<Attachment>, ask: suspend () -> Unit) {
+    private suspend fun watchStart(id: String, dir: String?, repliesBefore: Int, typed: String, atts: List<Attachment>, ask: suspend () -> Unit, epoch: Long) {
         fun started() = statuses.value.containsKey(id) || chat(id).messages.count { !it.info.isUser } > repliesBefore
+        fun current() = (startEpoch[id] ?: 0L) == epoch
         var healed = false
         var reasked = false
         val waits = listOf(3_500L, 8_000L, 17_000L)
         for ((round, wait) in waits.withIndex()) {
             // an error before any reply ends the wait at once: the card instead of a blank chat and a toast
             kotlinx.coroutines.withTimeoutOrNull(wait) {
-                while (!(lastError.containsKey(id) && !statuses.value.containsKey(id)) && !started() && !stoppedByHand(id)) kotlinx.coroutines.delay(400)
+                while (current() && !(lastError.containsKey(id) && !statuses.value.containsKey(id)) && !started() && !stoppedByHand(id)) kotlinx.coroutines.delay(400)
             }
-            if (stoppedByHand(id)) return
+            if (!current() || stoppedByHand(id)) return
             if (lastError.containsKey(id) && chat(id).messages.count { !it.info.isUser } <= repliesBefore) break
             if (started()) return
             // ask the server itself: the event stream may have missed the start
@@ -720,6 +722,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             if (type != null && type != "idle") { statuses.update { it + (id to type) }; return }
             val last = runCatching { api.messages(id, dir, 2).lastOrNull()?.info }.getOrNull()
             runCatching { chat(id).load() }
+            if (!current() || stoppedByHand(id)) return
             if (started()) return
             if (all != null && last != null && !Graph.devices.isRemote && round >= 1) {
                 if (last.isUser && !healed) {
@@ -736,13 +739,16 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 }
             }
         }
-        if (stoppedByHand(id)) return
+        if (!current() || stoppedByHand(id)) return
         if (resend(id, dir, typed, atts)) return
         stalled.update { it + (id to Stall(typed, atts, lastError[id])) }
     }
 
     /** Chats whose last message was already sent a second time by the app. */
     private val resent = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /** Bumped on every send: an older start watch must not heal, resend or report over a newer message. */
+    private val startEpoch = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /**
      * The server was reloading or its first load was cut off, and the message died in it: that is nobody's fault but
