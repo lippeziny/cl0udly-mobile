@@ -318,6 +318,7 @@ class Prefs(ctx: Context) {
     var permissionMode by str("permission_mode", "auto")  // ask | edits | auto
     var currentDir by str("current_dir", "/root/work")
     var pinned by str("pinned", "")
+    var remotePins by str("remote_pins", "")
     var memoryOff by str("memory_off", "")               // chats where memory is off while it's on for the rest
 
     // Subscription limits (in dollars). Default: the published OpenCode Go limits.
@@ -353,6 +354,12 @@ class Prefs(ctx: Context) {
         val s = pinnedSet().toMutableSet()
         if (!s.add(id)) s.remove(id)
         pinned = s.joinToString(",")
+    }
+    fun remotePinnedSet(): Set<String> = remotePins.split(',').filter { it.isNotBlank() }.toSet()
+    fun toggleRemotePin(key: String) {
+        val s = remotePinnedSet().toMutableSet()
+        if (!s.add(key)) s.remove(key)
+        remotePins = s.joinToString(",")
     }
 
     /** What you were typing in a chat, kept until you send it or erase it. */

@@ -26,12 +26,24 @@ data class ScheduledTask(
     val directory: String,
     val hour: Int,
     val minute: Int,
-    val repeat: String,          // once | daily | weekly
+    val repeat: String,          // once | daily | weekly | interval
     val enabled: Boolean = true,
     val lastRun: Long = 0,
     /** Weekly: the day it runs on, as in [Calendar.DAY_OF_WEEK]; 0 in tasks from before it was kept. */
     val day: Int = 0,
+    /** Weekly: comma-separated extra days (1..7, [Calendar.DAY_OF_WEEK]) when the task runs more than once a week. */
+    val days: String = "",
+    /** Interval: how many hours between runs. */
+    val hours: Int = 0,
+    /** Id of a paired phone to run on; empty means this phone. */
+    val device: String = "",
+    /** What happened on the last run: Done, Sent to <phone>, or the error. */
+    val lastStatus: String = "",
 )
+
+/** All days a weekly task runs on, from [ScheduledTask.days] or the single [ScheduledTask.day]. */
+fun ScheduledTask.daySet(): Set<Int> = days.split(',').mapNotNull { it.trim().toIntOrNull() }.filter { it in 1..7 }.toSet()
+    .ifEmpty { setOfNotNull(day.takeIf { it in 1..7 }) }
 
 object Scheduler {
     private val json = Json { ignoreUnknownKeys = true }
@@ -60,9 +72,10 @@ object Scheduler {
     fun remove(ctx: Context, id: String) { cancel(ctx, id); save(ctx, tasks.value.filterNot { it.id == id }) }
 
     fun nextTime(t: ScheduledTask, from: Long = System.currentTimeMillis()): Long {
+        if (t.repeat == "interval") return from + (t.hours.takeIf { it > 0 } ?: 1) * 60L * 60_000L
         val c = Calendar.getInstance().apply { timeInMillis = from; set(Calendar.HOUR_OF_DAY, t.hour); set(Calendar.MINUTE, t.minute); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }
-        val day = t.day.takeIf { t.repeat == "weekly" && it in 1..7 }
-        while (c.timeInMillis <= from || day != null && c.get(Calendar.DAY_OF_WEEK) != day) c.add(Calendar.DAY_OF_YEAR, 1)
+        val days = if (t.repeat == "weekly") t.daySet() else emptySet()
+        while (c.timeInMillis <= from || days.isNotEmpty() && c.get(Calendar.DAY_OF_WEEK) !in days) c.add(Calendar.DAY_OF_YEAR, 1)
         return c.timeInMillis
     }
 
@@ -81,12 +94,30 @@ object Scheduler {
      * Runs a task now. The phone may have closed the app since: the server is started and waited for (it used to
      * fail at once, with a message nobody was there to see), and a run that didn't work out leaves a notification.
      */
+    fun runNow(ctx: Context, t: ScheduledTask) {
+        Graph.scope.launch { run(ctx.applicationContext, t) }
+    }
+
+    private fun finish(ctx: Context, id: String, status: String) {
+        save(ctx, tasks.value.map { if (it.id == id) it.copy(lastStatus = status) else it })
+    }
+
     private suspend fun run(app: Context, t: ScheduledTask) {
         // the next time first: whatever happens to this run, the task stays on
-        upsert(app, t.copy(lastRun = System.currentTimeMillis(), enabled = t.repeat != "once"))
+        upsert(app, t.copy(lastRun = System.currentTimeMillis(), enabled = t.enabled && t.repeat != "once", lastStatus = if (t.device.isNotBlank()) "Sending…" else "Running…"))
         val wake = (app.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "ocmobile:scheduled")
             .apply { setReferenceCounted(false); acquire(15 * 60_000L) }
         try {
+            if (t.device.isNotBlank()) {
+                val peer = PairedPhones.peers.value.firstOrNull { it.id == t.device } ?: error("Paired phone not found")
+                val r = RemoteTasks.send(peer, t.prompt, directory = t.directory.takeIf { it.isNotBlank() })
+                if (r.status == "error") {
+                    val msg = r.error.ifBlank { "Couldn't reach " + peer.label.ifBlank { "the phone" } }
+                    finish(app, t.id, "Failed: $msg")
+                    PhoneBridge.notify(I18n.t("A scheduled task didn't run") + ": " + t.title, msg, 0x7000 + (t.id.hashCode() and 0xfff))
+                } else finish(app, t.id, "Sent to " + peer.label.ifBlank { "the phone" })
+                return
+            }
             if (!Graph.devices.isRemote && Graph.runtime.state.value !is RuntimeState.Running) {
                 Graph.runtime.startServer()
                 withTimeoutOrNull(6 * 60_000L) { Graph.runtime.state.first { it is RuntimeState.Running } }
@@ -96,8 +127,10 @@ object Scheduler {
             Graph.chats.send(app, s.id, t.prompt, emptyList())
             // awake while it works, up to the limit above
             withTimeoutOrNull(10 * 60_000L) { delay(5_000); Graph.chats.statuses.first { it[s.id] == null } }
+            finish(app, t.id, "Done")
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
+            finish(app, t.id, "Failed: " + (e.message ?: "Open cl0udly and try again"))
             PhoneBridge.notify(I18n.t("A scheduled task didn't run") + ": " + t.title, e.message ?: I18n.t("Open cl0udly and try again"), 0x7000 + (t.id.hashCode() and 0xfff))
         } finally { if (wake.isHeld) wake.release() }
     }

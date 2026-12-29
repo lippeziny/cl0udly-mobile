@@ -58,10 +58,11 @@ You have a persistent memory: plain markdown files in $MEMORY_DIR. It survives b
     val schedulingPrompt = """
 # Scheduled tasks
 
-You can schedule work to run later on this phone from any chat with the phone tools: `phone_schedule_task`
-(create or update: prompt, hour/minute or in_minutes, repeat once/daily/weekly, day, title, directory),
-`phone_list_scheduled_tasks` and `phone_cancel_scheduled_task`. A scheduled run starts cl0udly by itself and
-opens a new chat with the prompt you write, so make that prompt complete instructions for the future run.
+You can schedule work to run later from any chat with the phone tools: `phone_schedule_task`
+(create or update: prompt, hour/minute or in_minutes, repeat once/daily/weekly/interval, day or days, every_hours,
+device — a paired phone to run it there instead of this phone — title, directory), `phone_list_scheduled_tasks`
+and `phone_cancel_scheduled_task`. A scheduled run starts cl0udly by itself and opens a new chat with the prompt
+you write (or sends it to the paired phone set as device), so make that prompt complete instructions for the future run.
 When the user asks to schedule something, settle what and when with them and create it. For details, load the
 `scheduled-tasks` skill.
 """.trim()
