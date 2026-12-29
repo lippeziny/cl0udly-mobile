@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.21](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.20...v0.0.21) (2026-12-29)
+
+
+### Features
+
+* **remote:** pick agent, model, effort and skills in remote chats; peer meta endpoint ([ea43ff9](https://github.com/lippeziny/cl0udly-mobile/commit/ea43ff9d79034c7970d8ae27eeb9c68037754de6))
+
 ## [0.0.20](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.19...v0.0.20) (2026-12-29)
 
 
