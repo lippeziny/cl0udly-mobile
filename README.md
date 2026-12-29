@@ -64,6 +64,10 @@ The project's site: [almost.ink/en/download/cl0udly](https://almost.ink/en/downl
 
 **Charts and pictures.** Ask for a graph of your numbers or a drawing: line, bar and pie charts, math plots and SVG pictures are drawn right in the reply, with a small animation while they're being written.
 
+**It uses the phone.** With the free Shizuku app the agent can run commands with the rights of ADB, read the screen and tap in other apps. Off by default; you allow every command that changes something, and the screen for one task at a time.
+
+**Pictures.** Ask for a photo, a logo or a wallpaper: Pollinations draws them for free, or your own Google, OpenAI or OpenRouter key does.
+
 **Artifacts.** Files the agent writes collect in one place. Pages and pictures run as soon as you open them; the code, full screen, the browser, Share and Downloads are in the menu. Sites the agent builds open in a live preview that reloads on every edit.
 
 **A team of agents.** Helpers with their own name, role and model work in parallel as OpenCode subagents, and the chat shows what each one is doing. Or let the main agent decide how many it needs.
@@ -88,7 +92,7 @@ The project's site: [almost.ink/en/download/cl0udly](https://almost.ink/en/downl
 
 **The cloud.** A small pixel cloud lives in the app: it acts out what the agent is doing, reacts to taps and petting, dresses up for holidays and has its own room with games. The new look is calm and paper-colored in light and dark; the old night sky with pixel clouds is still in Settings, along with other looks.
 
-**Languages.** English, Russian and Brazilian Portuguese.
+**Languages.** English, Russian, Brazilian Portuguese, Indonesian and Simplified Chinese. For any other, open Settings, Language and tap "Didn't find your language? Make it yourself": the agent translates the app in a chat, and the language appears in the list.
 
 ## Changes in this fork
 
@@ -133,7 +137,7 @@ This repository is a fork of [mistqkw/cl0udly-mobile](https://github.com/mistqkw
 
 Fork additions: `runtime/Egress.kt`, `runtime/EgressLimit.kt`, `runtime/LaneServers.kt`, `data/LaneRouter.kt` and `assets/mtk-ipboost/` implement Settings → New IP (slots, fronts, probes, lanes); `data/Scheduler.kt` holds scheduled tasks; `data/RemoteShare.kt`, `data/RemoteTasks.kt`, `data/RemoteChats.kt`, `data/RemoteSync.kt` and `runtime/Tailscale.kt` implement paired phones and sharing; `data/LogDoctor.kt` is the automatic log doctor; `PhoneBridge.kt` carries the added phone tools.
 
-OpenCode is pinned to 1.19.4 (`RuntimeController.OC_VERSION`), the version the app is tested against.
+OpenCode is pinned to 1.19.6 (`RuntimeController.OC_VERSION`), the version the app is tested against.
 
 `targetSdk` is 28 on purpose: from 29 on, Android doesn't allow running binaries from the app's data folder, and proot needs that (Termux does the same). That is also why the app ships as an APK and not through Google Play.
 
@@ -149,7 +153,7 @@ Releases are cut by release-please (`.github/workflows/release-please.yml`): mer
 
 ## Contributing
 
-Bugs and ideas go to [Issues](../../issues). Translations live in `app/src/main/assets/i18n/` as plain tab-separated files, one per language, so fixing a line is a small pull request.
+Bugs and ideas go to [Issues](../../issues). Translations live in `app/src/main/assets/i18n/` as plain tab-separated files, one per language, so fixing a line is a small pull request. New built-in languages are not added, because the app can make them itself.
 
 This is a beta and there are bugs. It's mostly tested on a Pixel; reports from other phones help a lot.
 

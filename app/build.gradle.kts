@@ -90,6 +90,8 @@ dependencies {
     implementation(libs.gms.code.scanner)
     implementation(libs.zxing.core)
     implementation(libs.androidx.fragment)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
 
     testImplementation(libs.junit)
     // pictures of screens without a phone: build/shots (TopBarShotsTest)

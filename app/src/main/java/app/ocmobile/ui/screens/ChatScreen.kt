@@ -652,6 +652,12 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
             val planned = fresh || chat.messages.any { m -> m.parts.any { it.type == "tool" && it.raw.str("tool") == "todowrite" } }
             // while it works the plan stands in the chat itself (PlanList), unless the one line was chosen: not twice
             if (myQuestion == null && myPerm == null && planned && !(busy && fresh && Graph.prefs.planPlace != "line")) app.ocmobile.ui.components.ProgressCard(chat.todos, busy, id, fresh)
+            // what you sent to go after this task, until its turn comes
+            if (myQuestion == null && myPerm == null) app.ocmobile.ui.components.QueueCard(id) { m ->
+                hub.unqueue(id, m)
+                state.text = listOf(state.text.trim(), m.text).filter { it.isNotBlank() }.joinToString("\n")
+                state.attachments.addAll(m.atts)
+            }
             // the "report a bug" chat: once the agent has written the issue, one tap opens it on GitHub
             if (myQuestion == null && myPerm == null && dir?.trimEnd('/') == app.ocmobile.data.BugReport.CHAT_DIR) {
                 val written by androidx.compose.runtime.produceState<Pair<String, String>?>(null) {
@@ -703,6 +709,8 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                 val steps = remember(lastReply?.id, lastReply?.parts?.size, lastReply?.info?.time?.completed) {
                     lastReply?.let { r -> app.ocmobile.ui.components.NextSteps.of(r.parts.filter { it.type == "text" }.joinToString("\n\n") { it.text }) }.orEmpty()
                 }
+                Column {
+                app.ocmobile.ui.components.BusySendChoice(busy && !sendingNow && !megaLive && editing == null && state.canSend)
                 ComposerHost(
                     state = state, nav = nav, busy = busy || sendingNow, sessionId = id,
                     suggestions = if (Graph.prefs.nextSteps && editing == null) steps else emptyList(),
@@ -720,10 +728,12 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                         val atts = state.attachments.toList()
                         val e = editing
                         val drop = dropped
+                        val how = if (busy && !megaLive && e == null) Graph.prefs.busySend else "steer"
+                        if (how == "queue") { state.clear(); hub.enqueue(id, text, atts); return@ComposerHost }
                         state.clear(); stick = true; editing = null; sendingNow = true
                         // not in the screen's own scope: leaving the chat right after sending cut the message off
                         Graph.scope.launch {
-                            runCatching { if (e != null) hub.edit(ctx, id, e, text, atts, drop) else hub.send(ctx, id, text, atts) }
+                            runCatching { if (e != null) hub.edit(ctx, id, e, text, atts, drop) else if (how == "stop") hub.sendInstead(ctx, id, text, atts) else hub.send(ctx, id, text, atts) }
                                 .onFailure {
                                     // it didn't go (or the risk notice was declined): what was typed comes back
                                     if (here[0]) { if (state.text.isBlank()) state.text = text; if (state.attachments.isEmpty()) state.attachments.addAll(atts) }
@@ -739,6 +749,7 @@ fun ChatScreen(id: String, nav: Nav, onMenu: () -> Unit) {
                     },
                     onVoice = if (incognito) null else ({ voice = true }),
                 )
+                }
             }
         }
     }
@@ -891,18 +902,20 @@ private fun StallCard(s: app.ocmobile.data.ChatHub.Stall, onAgain: () -> Unit, o
 private fun RetryCard(r: app.ocmobile.data.RetryInfo, nav: Nav, onStop: () -> Unit) {
     val c = Oc.c
     val ctx = LocalContext.current
-    val free = r.message.contains("Free usage", ignoreCase = true)
+    val why = remember(r.message) { app.ocmobile.data.Refusal.of(r.message, app.ocmobile.data.Team.cost(Graph.prefs.providerId + "/" + Graph.prefs.modelId) == "free") }
+    val free = why == app.ocmobile.data.Refusal.Kind.FreeCap
     val vpn = free && app.ocmobile.runtime.Dns.onVpn(ctx)
     val mobile = free && !vpn && app.ocmobile.runtime.Dns.onMobile(ctx)
     val dns = !free && Regex("EAI_AGAIN|ENOTFOUND|getaddrinfo").containsMatchIn(r.message) // i18n-ignore
     app.ocmobile.ui.components.Notice(
         if (free) Ic.Clock else Ic.Warning,
-        if (free) "The free limit is used up" else if (dns) "No connection to the provider" else r.title ?: "The provider is not answering",
+        if (free) "The free limit is used up" else if (dns) "No connection to the provider" else r.title ?: refusalTitle(why) ?: "The provider is not answering",
         if (free) app.ocmobile.data.I18n.t("OpenCode's server caps the built-in free models, and waiting doesn't always help. Another free model or your own provider goes on right away.") +
             (if (vpn) " " + app.ocmobile.data.I18n.t("A VPN shares its address with other people, and the cap counts all of them. Add cl0udly to your VPN's exceptions (split tunneling) and the free models go out from your own address while the VPN stays on.") else "") +
             (if (mobile) " " + app.ocmobile.data.I18n.t("On mobile data your carrier may share one address between many people, and the cap counts all of them. On Wi-Fi it is often free again.") else "")
         else if (dns) "The phone couldn't look up the provider's address. Check the internet, or turn off the VPN or Private DNS for a moment."
-        else "OpenCode keeps trying by itself. Stop it to send your next message with another model.",
+        else refusalText(why, Graph.catalog.providerName(Graph.prefs.providerId)) ?: (app.ocmobile.data.Refusal.words(r.message).let { if (it.isBlank()) "" else it.trimEnd('.') + ". " } +
+            app.ocmobile.data.I18n.t("OpenCode keeps trying by itself. Stop it to send your next message with another model.")),
         app.ocmobile.ui.components.Tone.Wait, Modifier.padding(top = 12.dp),
         meta = r.nextAt?.let { at -> {
             var left by androidx.compose.runtime.remember(at) { androidx.compose.runtime.mutableLongStateOf(at - System.currentTimeMillis()) }

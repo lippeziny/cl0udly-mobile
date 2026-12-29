@@ -21,6 +21,7 @@ import app.ocmobile.data.RemoteShare
 import app.ocmobile.data.RemoteTasks
 import app.ocmobile.data.RemoteChats
 import app.ocmobile.data.LogDoctor
+import app.ocmobile.data.PhoneControl
 import app.ocmobile.data.Widgets
 import app.ocmobile.data.Devices
 import app.ocmobile.data.ChatHub
@@ -117,6 +118,7 @@ object Graph {
         LogDoctor.start()
         PhoneBridge.start()
         RemoteShare.init()
+        PhoneControl.start()
         scope.launch(Dispatchers.IO) { Widgets.load() }
         LiveNotify.start()
         // the server is up: connect the "phone" MCP to it (the config entry changes only when needed)

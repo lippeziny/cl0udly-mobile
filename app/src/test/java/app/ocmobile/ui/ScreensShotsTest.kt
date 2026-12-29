@@ -60,6 +60,7 @@ import app.ocmobile.ui.theme.Oc
 import app.ocmobile.ui.theme.OcTheme
 import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import org.junit.After
 import androidx.compose.ui.graphics.asImageBitmap
@@ -257,6 +258,15 @@ class ScreensShotsTest {
     private fun atWorkLine() { Graph.prefs.planPlace = "line"; atWork() }
     @Test fun atWorkLineDark() = shot("at-work-line-dark", before = ::atWorkLine, then = { compose.onNodeWithText("2/4").assertExists(); compose.onNodeWithText("Оживить диагностику и протокол на JS").assertExists() }) { ChatScreen("ses_1", Nav(), {}) }
     @Test fun atWorkLineLight() = shot("at-work-line-light", "light", ::atWorkLine) { ChatScreen("ses_1", Nav(), {}) }
+    /** Issue #58: typed while it works, with a message already waiting. */
+    private fun atWorkQueue() { Graph.prefs.busySend = "queue"; atWork(); Graph.chats.enqueue("ses_1", "Потом собери всё в один файл и проверь на узком экране телефона", emptyList()) }
+    private fun typeMore() {
+        compose.onNode(hasSetTextAction()).performTextInput("и добавь тёмную тему"); compose.mainClock.advanceTimeBy(1_000)
+        compose.onNodeWithText("Когда закончит").assertExists(); compose.onNodeWithText("Потом собери", substring = true).assertExists()
+    }
+    @Test fun atWorkQueueDark() = shot("at-work-queue-dark", before = ::atWorkQueue, then = ::typeMore) { ChatScreen("ses_1", Nav(), {}) }
+    @Test fun atWorkQueueLight() = shot("at-work-queue-light", "light", ::atWorkQueue, ::typeMore) { ChatScreen("ses_1", Nav(), {}) }
+    @Test fun atWorkQueueHeld() = shot("at-work-queue-held", "light", { atWorkQueue(); Graph.scope.launch { Graph.chats.stop("ses_1") } }, { compose.onNodeWithText("Отправить сейчас").assertExists() }) { ChatScreen("ses_1", Nav(), {}) }
     @Test @Config(qualifiers = "ru-w411dp-h1900dp-xxhdpi") fun layoutLight() = shot("layout-light", "light") { app.ocmobile.ui.screens.LayoutScreen(Nav()) }
     @Test @Config(qualifiers = "ru-w411dp-h1900dp-xxhdpi") fun layoutDark() = shot("layout-dark") { app.ocmobile.ui.screens.LayoutScreen(Nav()) }
     @Test fun atWorkOpen() = shot("at-work-open", "light", ::atWork, then = { compose.onNodeWithText("Оживить диагностику и протокол на JS").performClick(); compose.mainClock.advanceTimeBy(800) }) { ChatScreen("ses_1", Nav(), {}) }
@@ -291,6 +301,38 @@ class ScreensShotsTest {
         compose.onNode(hasSetTextAction()).performTextInput("меню"); compose.mainClock.advanceTimeBy(1_500)
         compose.onNodeWithText("3 / 3").assertExists()
     }) { ChatScreen("ses_1", Nav(), {}) }
+    // ---------- beta-2: phone control, pictures, refusals ----------
+
+    private fun control(st: app.ocmobile.data.PhoneControl.State, on: Boolean) { app.ocmobile.data.PhoneControl.state.value = st; Graph.prefs.phoneControl = on }
+    @Test @Config(qualifiers = "ru-w411dp-h1900dp-xxhdpi") fun phoneToolsDark() = shot("phone-tools-dark") { app.ocmobile.ui.screens.PhoneToolsScreen(Nav()) }
+    @Test @Config(qualifiers = "ru-w411dp-h1900dp-xxhdpi") fun phoneToolsReady() = shot("phone-tools-ready", "light", then = { control(app.ocmobile.data.PhoneControl.State.Ready, true); compose.mainClock.advanceTimeBy(600) }) { app.ocmobile.ui.screens.PhoneToolsScreen(Nav()) }
+    @Test @Config(qualifiers = "ru-w411dp-h1900dp-xxhdpi") fun teamPictures() = shot("team-pictures", "light") { app.ocmobile.ui.screens.TeamScreen(Nav()) }
+    @Test fun askCommand() = dialog("ask-command", "dark") {
+        app.ocmobile.data.PhoneBridge.asking.value = app.ocmobile.data.PhoneBridge.Ask(I18n.t("Run this on your phone?"), "rm -r /sdcard/Download/old\n\n" + I18n.t("This may delete or change something for good."), kotlinx.coroutines.CompletableDeferred(), true)
+        app.ocmobile.ui.PhoneAskHost()
+    }
+
+    /** A picture the agent made, then a paid model without money. */
+    private fun made() {
+        chat()
+        val f = Graph.paths.host("/root/chats/pictures/boat.jpg").apply { parentFile?.mkdirs() }
+        val b = Bitmap.createBitmap(672, 384, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF5B8FB0.toInt()) }
+        f.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        val c = Graph.chats.chat("ses_1")
+        fun add(id: String, role: String, error: String? = null, vararg parts: String) = c.messages.add(ChatMessage(id, MessageInfo(id = id, sessionID = "ses_1", role = role, modelID = "claude-opus-5-6", providerID = "anthropic",
+            error = error?.let { OcJson.parseToJsonElement(it) as JsonObject }, time = TimeInfo(created = 1_766_000_100_000, completed = 1_766_000_160_000))).also { m -> parts.forEach { m.parts.add(Part(OcJson.parseToJsonElement(it) as JsonObject)) } })
+        add("msg_5", "user", null, """{"id":"p5","type":"text","text":"Нарисуй лодку на озере"}""")
+        add("msg_6", "assistant", null, """{"id":"p6","type":"tool","tool":"generate_image","callID":"c6","state":{"status":"completed","input":{"prompt":"a boat"},"output":"ok","metadata":{"filePath":"/root/chats/pictures/boat.jpg"}}}""", """{"id":"p7","type":"text","text":"Готово."}""")
+        add("msg_7", "user", null, """{"id":"p8","type":"text","text":"Теперь на Opus"}""")
+        add("msg_8", "assistant", """{"name":"APIError","data":{"message":"Your credit balance is too low to access the Anthropic API."}}""")
+    }
+    @Test @Config(qualifiers = "ru-w411dp-h1400dp-xxhdpi") fun madePictureDark() = shot("made-picture-dark", before = ::made, then = { compose.onNodeWithText("Эта модель платная").assertExists() }) { ChatScreen("ses_1", Nav(), {}) }
+
+    /** The card from the report: Google refused, and all it said was "not answering". */
+    private fun retry() { chat(); Graph.chats.statuses.value = mapOf("ses_1" to "retry"); Graph.prefs.providerId = "google"; Graph.prefs.modelId = "gemini-x"
+        Graph.chats.retries.value = mapOf("ses_1" to app.ocmobile.data.RetryInfo("Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-x", null, null, null)) }
+    @Test fun retryGoogle() = shot("retry-google", before = ::retry, then = { compose.onNodeWithText("Бесплатно с твоим ключом эта модель не работает").assertExists() }) { ChatScreen("ses_1", Nav(), {}) }
+
     @Test fun findDark() = find("dark")
     @Test fun findLight() = find("light")
 

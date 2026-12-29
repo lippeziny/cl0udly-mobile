@@ -76,6 +76,13 @@ class OpenCodeApi(
     val streamHttp: OkHttpClient = http.newBuilder().readTimeout(30, TimeUnit.SECONDS).pingInterval(20, TimeUnit.SECONDS).build()
 
     /**
+     * The same for the server on this phone. There is no network to drop, a server that died closes the stream at once,
+     * so silence only means it is busy. Hanging up after 30 s made the app connect and read its lists again, which
+     * kept a slow phone's server busy: the next silence (#50). The watchdog looks after a real hang.
+     */
+    val localStreamHttp: OkHttpClient by lazy { streamHttp.newBuilder().readTimeout(3, TimeUnit.MINUTES).build() }
+
+    /**
      * Session calls go to the opencode server that owns the session's exit lane while that server runs
      * (per-chat IPs); everything else stays on the main server. A remote device or a fixed client never reroutes.
      */

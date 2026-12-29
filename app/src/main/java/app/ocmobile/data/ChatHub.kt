@@ -54,7 +54,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     private val continued = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     /** The provider dropped the reply midway (a reseller's "stream interrupted"), not a failure of the request. */
-    fun isCutOff(msg: String) = msg.lowercase().let { it.contains("stream_interrupted") || it.contains("stream interrupted") || it.contains("поток прерван") } // i18n-ignore
+    fun isCutOff(msg: String) = msg.lowercase().let { it.contains("stream_interrupted") || it.contains("stream interrupted") || it.contains("поток прерван") || it.contains("ending with a model turn") } // i18n-ignore
 
     /**
      * Picks the task up where the cut-off reply stopped, by sending "continue" the way a person would: the steps
@@ -200,7 +200,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         // Device switch (Remote control): everything tied to the previous server is reset.
         Graph.scope.launch {
             Graph.devices.activeId.drop(1).collect {
-                chats.clear(); all.value = emptyMap(); sessions.value = emptyList(); statuses.value = emptyMap()
+                queueFlow.value = Queue(); chats.clear(); all.value = emptyMap(); sessions.value = emptyList(); statuses.value = emptyMap()
                 permissions.value = emptyList(); questions.value = emptyList(); retries.value = emptyMap(); loaded.value = false
             }
         }
@@ -210,6 +210,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             if (all.value.isEmpty() && !loaded.value && !Graph.devices.isRemote) { all.value = l.associateBy { it.id }; publish(); loaded.value = true }
         }
         Graph.scope.launch { events.events.collect(::handle) }
+        Graph.scope.launch { runQueue() }
         Graph.scope.launch {
             events.generation.collect { g ->
                 if (g > 0) {
@@ -394,7 +395,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             "session.created", "session.updated" -> p.obj("info")?.let {
                 runCatching { OcJson.decodeFromJsonElement(Session.serializer(), it) }.getOrNull()?.let(::upsert)
             }
-            "session.deleted" -> p.obj("info")?.str("id")?.let { id -> all.update { it - id }; publish() }
+            "session.deleted" -> p.obj("info")?.str("id")?.let { id -> all.update { it - id }; changeQueue { it.drop(id) }; publish() }
             "session.status" -> {
                 val id = p.str("sessionID") ?: return
                 val t = p.obj("status")?.str("type") ?: return
@@ -409,7 +410,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                     val a = st.obj("action")
                     retries.update { it + (id to RetryInfo(st.str("message") ?: "Retrying…", a?.str("label"), a?.str("link"), a?.str("title"), st.str("next")?.toLongOrNull())) }
                     if (Limits.leave(st.str("message").orEmpty(), st.str("attempt")?.toIntOrNull() ?: 1)) {
-                        if (!rotateAndRetry(id)) hop(id)
+                        if (Limits.final(st.str("message").orEmpty())) Limits.refused += prefs.providerId + "/" + prefs.modelId
+                        if (!rotateAndRetry(id)) hop(id, st.str("message").orEmpty())
                     }
                     // a 429 from Copilot is retried by OpenCode rather than failed
                     if (st.str("message")?.contains(ToolCallFix.COPILOT_CAPPED) == true && prefs.providerId == FreeModels.COPILOT_ID)
@@ -435,7 +437,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             "session.error" -> {
                 if (p.obj("error")?.str("name") == "MessageAbortedError" || p.str("sessionID")?.let(::stoppedByHand) == true) return
                 val msg = p.obj("error")?.obj("data")?.str("message") ?: p.obj("error")?.str("name")
-                if (msg != null) p.str("sessionID")?.let { lastError[it] = msg }
+                if (msg != null) p.str("sessionID")?.let { lastError[it] = msg; errorAt[it] = System.currentTimeMillis() }
                 // the app itself cut the old turn to send a new message: the interruption is ours, not a failure
                 // (if it took the new message with it, the "reply didn't start" card says so)
                 if (p.str("sessionID")?.let { cutForSend[it]?.let { t -> System.currentTimeMillis() - t < 10_000 } } == true && msg?.let(::isInterrupt) != false) return
@@ -443,6 +445,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 if (cut != null && msg != null && isCutOff(msg) && autoContinue(cut)) { toasts.tryEmit(I18n.t("The provider cut the reply off, continuing")); return }
                 if (cut != null && cut in compacting) return
                 if (cut != null && msg != null && all.value[cut]?.parentID.isNullOrBlank() && isTooBig(msg) && shrinkAndGoOn(cut)) { toasts.tryEmit(I18n.t("The request got too big. Shortening the chat and going on")); return }
+                if (cut != null && msg != null && moveOn(cut, msg)) return
                 // Copilot's month is used up: carry on with the model that needs no account
                 val sid = p.str("sessionID")
                 // a free model's limit: with egress rotation on, the message goes again over a new exit IP
@@ -461,6 +464,66 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 if (sid != null && !(e.type.startsWith("message.part") && stopping.containsKey(sid))) chats[sid]?.onEvent(e.type, p)
             }
         }
+    }
+
+    // ---------- messages that wait their turn (#58) ----------
+
+    private val queueFlow = MutableStateFlow(Queue.load(prefs.queuedTexts))
+    internal val queue: kotlinx.coroutines.flow.StateFlow<Queue> get() = queueFlow
+
+    private fun changeQueue(f: (Queue) -> Queue) {
+        val before = queueFlow.value
+        queueFlow.update(f)
+        if (queueFlow.value != before && !Graph.devices.isRemote) prefs.queuedTexts = queueFlow.value.save(::isIncognito)
+    }
+
+    fun enqueue(id: String, text: String, atts: List<Attachment>) = changeQueue { it.add(id, Queued(text, atts)) }
+    fun unqueue(id: String, m: Queued) = changeQueue { it.remove(id, m.id) }
+    /** "Send now" on a queue that stands still. */
+    fun releaseQueue(id: String) { lastError.remove(id); changeQueue { it.release(id) } }
+
+    /** Nothing runs in the chat and nothing is about to: no question open, no retry, no compacting, no rewinding. */
+    private fun quiet(id: String): Boolean = statuses.value[id] == null && !stopping.containsKey(id) && !stoppedByHand(id) && id !in compacting && !switching &&
+        id !in stalled.value && id !in interrupted.value && !sendingNow.contains(id) &&
+        permissions.value.none { it.sessionID == id } && questions.value.none { it.sessionID == id } &&
+        System.currentTimeMillis() - (cutForSend[id] ?: 0) > 10_000 && (Graph.devices.isRemote || Graph.runtime.state.value is app.ocmobile.runtime.RuntimeState.Running)
+
+    /** Chats a message is on its way in: the server says "busy" only once it has it. */
+    private val sendingNow = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /** Sends what waits, one message per finished task. A task that failed keeps its queue: the next step may need it. */
+    private suspend fun runQueue() {
+        while (true) {
+            queueFlow.first { q -> q.waiting.keys.any { it !in q.held } }
+            delay(700)
+            val before = queueFlow.value.ready(::quiet)
+            if (before.isEmpty()) continue
+            // still quiet a moment later: a task that goes on by itself is idle for a second in between
+            delay(1_300)
+            for (id in queueFlow.value.ready(::quiet).filter { it in before }) {
+                // the app often goes on after an error by itself (a cut-off reply, a request too big): give it time to
+                if (lastError.containsKey(id)) { if (System.currentTimeMillis() - (errorAt[id] ?: 0) > 20_000) changeQueue { it.hold(id) }; continue }
+                // the app's list may have missed the start of a turn: the server knows
+                val running = runCatching { api.statuses(session(id)?.directory)[id]?.str("type")?.let { it != "idle" } == true }.getOrDefault(true)
+                if (running) continue
+                val next = queueFlow.value.waiting[id]?.firstOrNull() ?: continue
+                changeQueue { it.remove(id, next.id) }
+                runCatching { send(Graph.app, id, next.text, next.atts) }.onFailure { e ->
+                    changeQueue { it.putBack(id, next) }
+                    if (e !is MegaSearch.Cancelled) toasts.tryEmit(e.message ?: "Send failed")
+                }
+                // the turn starts a moment after the server took the message
+                kotlinx.coroutines.withTimeoutOrNull(8_000) { statuses.first { it[id] != null } }
+            }
+        }
+    }
+
+    private val errorAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Stops what runs now and sends this instead; the work done so far stays. */
+    suspend fun sendInstead(ctx: Context, id: String, text: String, atts: List<Attachment>) {
+        if (statuses.value[id] != null) abortAndWait(id, session(id)?.directory)
+        send(ctx, id, text, atts)
     }
 
     // ---------- sending ----------
@@ -526,6 +589,11 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
 
     /** [internal]: a message the app sends itself during a Mega search (a hint from a card, "write the report"). */
     suspend fun send(ctx: Context, sessionId: String, text: String, atts: List<Attachment>, keepParts: List<JsonObject> = emptyList(), internal: Boolean = false) {
+        sendingNow.add(sessionId)
+        try { sendOut(ctx, sessionId, text, atts, keepParts, internal) } finally { sendingNow.remove(sessionId) }
+    }
+
+    private suspend fun sendOut(ctx: Context, sessionId: String, text: String, atts: List<Attachment>, keepParts: List<JsonObject>, internal: Boolean) {
         // a new message makes an undo final (OpenCode drops the reverted messages then)
         Rewind.undone.remove(sessionId)
         if (!internal) { resent.remove(sessionId); ChatModels.sent(sessionId); continued.remove(sessionId); shrunk.remove(sessionId); resumed.remove(sessionId); hopped.remove(sessionId); rotateTried.remove(sessionId) }
@@ -669,6 +737,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     /** Undoes the agent's work from [m] on: those messages go and the files it changed come back as they were. */
     suspend fun undoFrom(sessionId: String, m: ChatMessage) {
         val dir = session(sessionId)?.directory
+        changeQueue { it.hold(sessionId) }
         abortAndWait(sessionId, dir)
         api.revert(sessionId, dir, m.id)
         chats[sessionId]?.truncateFrom(m.id)
@@ -684,6 +753,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         // while the turn runs deletes the message it is writing to; it then dies on a database error (#48)
         val quiet = try { stopTurn({ api.abort(id, dir) }, { api.statuses(dir)[id]?.str("type")?.let { it != "idle" } == true }) } finally { stoppedAt.remove(id, now) }
         if (!quiet) error(I18n.t("The last reply is still stopping. Try again in a moment."))
+        cutForSend[id] = System.currentTimeMillis() // what comes next is on its way: the queue waits for it
         kotlinx.coroutines.withTimeoutOrNull(3_000) { statuses.first { it[id] == null } }
     }
 
@@ -754,6 +824,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     /** The stop button: quietly, with no error sound, no double knock, no sad or happy cloud. */
     suspend fun stop(id: String) {
         val now = System.currentTimeMillis()
+        // stop means stop: what waited for the end of this task doesn't start on its own
+        changeQueue { it.hold(id) }
         stoppedAt[id] = now
         stopping[id] = now
         try { stopOnServer(id, now) } finally { stopping.remove(id, now) }
@@ -916,6 +988,33 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         return true
     }
 
+
+    /** What the hop says: the reason, when the model gave one. */
+    private fun hopText(from: String, why: String, to: String) = when {
+        Refusal.of(why, true) == Refusal.Kind.Region -> "$from isn't available in your country, switched to $to"
+        Limits.isLimit(null, why) -> "$from's free limit is used up, switched to $to"
+        else -> "The model isn't answering, switched to $to"
+    }
+
+    /**
+     * A free model refused for good (switched off, or closed for this country). That comes as an error rather than a
+     * retry, so nothing else would move on. True when another one takes over and the error needs no words.
+     */
+    private fun moveOn(id: String, msg: String): Boolean {
+        if (!Limits.final(msg)) return false
+        val cur = prefs.providerId + "/" + prefs.modelId
+        // the chat was on another model when it asked: the refusal isn't about the chosen one
+        chats[id]?.messages?.lastOrNull { it.info.isUser }?.info?.modelName?.let { if (it != prefs.modelId) return false }
+        Limits.refused += cur
+        if (!canHop(id) || Limits.nextFree(tried = hopped[id].orEmpty() + cur) == null) return false
+        Graph.scope.launch {
+            // the hop that led to this model may still be finishing
+            kotlinx.coroutines.withTimeoutOrNull(10_000) { while (switching) delay(50) }
+            if (prefs.providerId + "/" + prefs.modelId == cur) hop(id, msg)
+        }
+        return true
+    }
+
     /** Sends the last user message again (or continues the work) in one chat that stopped on a free limit. */
     private suspend fun resumeOnNewIp(id: String) {
         val dir = session(id)?.directory
@@ -934,17 +1033,21 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         } else edit(Graph.app, id, last, text, emptyList(), internal = true)
     }
 
+    private fun canHop(id: String): Boolean {
+        val cur = prefs.providerId + "/" + prefs.modelId
+        return prefs.providerId == "opencode" && Team.cost(cur) == "free" && all.value[id]?.parentID?.isNotBlank() != true && !MegaSearch.isMega(id) && (hopped[id].orEmpty() + cur).size <= 4
+    }
+
     /**
      * A free OpenCode model hit its limit or doesn't answer: the task goes on with another free one, four at most
      * per message of yours. What the agent has already done stays: then it is told to continue, and only a message
      * nothing was done for is sent again. A model you pay for is never swapped, that is your choice to make.
      */
-    private fun hop(id: String) {
+    private fun hop(id: String, why: String = "") {
         val cur = prefs.providerId + "/" + prefs.modelId
-        if (switching || prefs.providerId != "opencode" || Team.cost(cur) != "free") return
-        if (all.value[id]?.parentID?.isNotBlank() == true || MegaSearch.isMega(id)) return
+        if (switching || !canHop(id)) return
+        val from = Graph.catalog.providers.value.firstOrNull { it.id == prefs.providerId }?.models?.get(prefs.modelId)?.name?.ifBlank { null } ?: prefs.modelId
         val tried = hopped[id].orEmpty() + cur
-        if (tried.size > 4) return
         switching = true
         Graph.scope.launch {
             try {
@@ -961,7 +1064,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                     toasts.tryEmit("The model isn't answering, switched to GitHub Copilot")
                 } else {
                     prefs.providerId = next.first; prefs.modelId = next.second; prefs.variant = ""
-                    toasts.tryEmit("The model isn't answering, switched to ${next.third}")
+                    toasts.tryEmit(hopText(from, why, next.third))
                 }
                 hopped[id] = tried
                 if (worked || text.isBlank()) {
