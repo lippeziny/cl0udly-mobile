@@ -524,7 +524,7 @@ private fun SharePhoneSheet(onDismiss: () -> Unit) {
             if (bmp != null) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
-                    contentDescription = "Pairing QR code",
+                    contentDescription = app.ocmobile.data.I18n.t("Pairing QR code"),
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.size(240.dp).clip(Oc.round(14.dp)).background(androidx.compose.ui.graphics.Color.White).padding(8.dp),
                 )

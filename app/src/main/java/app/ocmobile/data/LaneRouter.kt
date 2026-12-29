@@ -13,6 +13,9 @@ import org.json.JSONObject
  */
 object LaneRouter {
     private val lock = Any()
+    /** "egress_lane_map" parsed, read back on every request: kept until the stored text changes. */
+    private var cachedRaw: String? = null
+    private val cached = HashMap<String, Int>()
 
     /** True when per-chat IPs apply right now: split on, WARP route, local runtime. */
     fun enabled(): Boolean =
@@ -49,19 +52,22 @@ object LaneRouter {
     }
 
     private fun load(): MutableMap<String, Int> {
-        val out = HashMap<String, Int>()
         val raw = Graph.prefs.egressLaneMap
-        if (raw.isBlank()) return out
-        runCatching {
+        if (raw == cachedRaw) return cached
+        cached.clear()
+        if (raw.isNotBlank()) runCatching {
             val o = JSONObject(raw)
-            for (k in o.keys()) out[k] = o.optInt(k, 0)
+            for (k in o.keys()) cached[k] = o.optInt(k, 0)
         }
-        return out
+        cachedRaw = raw
+        return cached
     }
 
     private fun save(m: Map<String, Int>) {
         val o = JSONObject()
         m.forEach { (k, v) -> o.put(k, v) }
-        Graph.prefs.egressLaneMap = if (m.isEmpty()) "" else o.toString()
+        val raw = if (m.isEmpty()) "" else o.toString()
+        cachedRaw = raw
+        Graph.prefs.egressLaneMap = raw
     }
 }

@@ -348,7 +348,7 @@ object RemoteShare {
             val api = localApi()
             val session = api.createSession(t.directory, title = "📱 from ${t.sender}")
             update(id) { it.copy(sessionId = session.id) }
-            PhoneBridge.notify("Task from ${t.sender}", t.prompt.take(200), ("share-in-" + id).hashCode())
+            PhoneBridge.notify(I18n.t("Task from ${t.sender}"), t.prompt.take(200), ("share-in-" + id).hashCode())
 
             val parts = buildJsonArray {
                 add(buildJsonObject {
@@ -375,9 +375,9 @@ object RemoteShare {
                 val msgs = runCatching { api.messages(session.id, t.directory, limit = 12) }.getOrNull().orEmpty()
                 val last = msgs.lastOrNull { !it.info.isUser }
                 if (last?.info?.error != null) {
-                    val msg = last.info.errorMessage ?: "Task failed"
+                    val msg = last.info.errorMessage ?: I18n.t("Task failed")
                     update(id) { it.copy(status = "error", error = msg, output = output) }
-                    PhoneBridge.notify("Task failed", msg.take(180), ("share-done-" + id).hashCode())
+                    PhoneBridge.notify(I18n.t("Task failed"), msg.take(180), ("share-done-" + id).hashCode())
                     return
                 }
                 val text = last?.parts?.filter { it.type == "text" }?.joinToString("") { it.text }.orEmpty().trim()
@@ -386,16 +386,16 @@ object RemoteShare {
                 if (!busy && !sawBusy && System.currentTimeMillis() - started > 12_000 && last != null) break
             }
             if (output.isBlank()) {
-                update(id) { it.copy(status = "error", error = "No answer from the model") }
-                PhoneBridge.notify("Task failed", "No answer from the model", ("share-done-" + id).hashCode())
+                update(id) { it.copy(status = "error", error = I18n.t("No answer from the model")) }
+                PhoneBridge.notify(I18n.t("Task failed"), I18n.t("No answer from the model"), ("share-done-" + id).hashCode())
             } else {
                 update(id) { it.copy(status = "done", output = output) }
-                PhoneBridge.notify("Task finished", output.take(180), ("share-done-" + id).hashCode())
+                PhoneBridge.notify(I18n.t("Task finished"), output.take(180), ("share-done-" + id).hashCode())
             }
         } catch (e: Exception) {
             val msg = e.message?.takeIf { it.isNotBlank() } ?: e.toString()
             update(id) { it.copy(status = "error", error = msg) }
-            PhoneBridge.notify("Task failed", msg.take(180), ("share-done-" + id).hashCode())
+            PhoneBridge.notify(I18n.t("Task failed"), msg.take(180), ("share-done-" + id).hashCode())
         }
     }
 }

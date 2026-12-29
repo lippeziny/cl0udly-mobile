@@ -94,6 +94,7 @@ object PhoneControl {
     /** Only looks and changes nothing: the whole line is one known command, with nothing chained to it. */
     fun onlyLooks(cmd: String): Boolean = cmd.trim().let { c -> LOOKS.any { it.matches(c) } }
 
+    private val SCREEN_CMD = Regex("\\b(input|uinput|sendevent|monkey|uiautomator)\\b")
     private val DANGER = Regex("\\b(rm|rmdir|unlink|truncate|dd|mkfs\\S*|uninstall|clear|disable\\S*|wipe\\S*|format|reboot|shutdown|trim-caches|MASTER_CLEAR|FACTORY_RESET|delete)\\b|>")
 
     /** May delete or overwrite something: the question says so. */
@@ -130,7 +131,7 @@ object PhoneControl {
         if (cmd.isBlank()) error("command is required") // i18n-ignore
         // the whole command is read by the user before it runs, and a hidden tap could press "Allow" for them
         if (cmd.length > 1500) error("Too long for the user to check: split it into shorter commands.") // i18n-ignore
-        if (Regex("\\b(input|uinput|sendevent|monkey|uiautomator)\\b").containsMatchIn(cmd)) error("Taps, typing and reading the screen go through $SCREEN and $ACT.") // i18n-ignore
+        if (SCREEN_CMD.containsMatchIn(cmd)) error("Taps, typing and reading the screen go through $SCREEN and $ACT.") // i18n-ignore
         needReady()
         if (!onlyLooks(cmd)) {
             val note = if (risky(cmd)) "\n\n" + I18n.t("This may delete or change something for good.") else ""
@@ -181,19 +182,24 @@ object PhoneControl {
 
     class StopReceiver : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) = stopScreen() }
 
+    private val FRONT = Regex("mCurrentFocus=Window\\{\\S+ \\S+ ([\\w.]+)")
+    private val OWN_FINGERS = setOf("com.miui.securitycenter", "com.lbe.security.miui", "com.huawei.systemmanager")
+
     /** Which app is in front, from "mCurrentFocus=Window{1a2b u0 com.app/com.app.Main}". */
-    fun front(dump: String): String? = Regex("mCurrentFocus=Window\\{\\S+ \\S+ ([\\w.]+)").findAll(dump).lastOrNull()?.groupValues?.get(1)
+    fun front(dump: String): String? = FRONT.findAll(dump).lastOrNull()?.groupValues?.get(1)
 
     /** The windows where only the user's own finger counts. */
     fun offLimits(pkg: String?): Boolean = pkg == null || "NotificationShade" in pkg || pkg.startsWith("app.ocmobile") || pkg == MANAGER || "permissioncontroller" in pkg || "packageinstaller" in pkg ||
-        "securitypermission" in pkg || pkg in setOf("com.miui.securitycenter", "com.lbe.security.miui", "com.huawei.systemmanager")
+        "securitypermission" in pkg || pkg in OWN_FINGERS
 
     class Item(val kind: String, val label: String, val x: Int, val y: Int, val tap: Boolean, val field: Boolean)
 
     private val NODE = Regex("<node ([^>]*?)/?>")
     private val ATTR = Regex("([\\w-]+)=\"([^\"]*)\"")
     private val BOUNDS = Regex("\\[(-?\\d+),(-?\\d+)]\\[(-?\\d+),(-?\\d+)]")
-    private fun plain(s: String) = Regex("&#(\\d+);").replace(s) { it.groupValues[1].toIntOrNull()?.let { n -> runCatching { String(Character.toChars(n)) }.getOrNull() } ?: " " }
+    private val ENTITY = Regex("&#(\\d+);")
+    private val PKG = Regex("[A-Za-z][\\w.]+")
+    private fun plain(s: String) = ENTITY.replace(s) { it.groupValues[1].toIntOrNull()?.let { n -> runCatching { String(Character.toChars(n)) }.getOrNull() } ?: " " }
         .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&").replace('\n', ' ').trim()
 
     /** uiautomator's XML as a short list: what is written, where to tap. What is typed into a password field is left out. */
@@ -251,7 +257,7 @@ object PhoneControl {
             "key" -> "input keyevent ${KEYS[app] ?: error("text must be one of: ${KEYS.keys.joinToString(", ")}")}" // i18n-ignore
             "type" -> null
             "open_app" -> {
-                if (!Regex("[A-Za-z][\\w.]+").matches(app)) error("text must be the app's package, e.g. com.android.settings; find it with $SHELL: pm list packages") // i18n-ignore
+                if (!PKG.matches(app)) error("text must be the app's package, e.g. com.android.settings; find it with $SHELL: pm list packages") // i18n-ignore
                 if (offLimits(app)) error("Only the user opens this app.") // i18n-ignore
                 "monkey -p $app -c android.intent.category.LAUNCHER 1" // i18n-ignore
             }
