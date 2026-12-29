@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.0.20](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.19...v0.0.20) (2026-12-29)
+
+
+### Features
+
+* **remote:** full chat actions and attachments on paired phones; scheduling on another phone and richer schedule options ([36b6378](https://github.com/lippeziny/cl0udly-mobile/commit/36b637842f14b4c7f88736f5f26dd279e77b055a))
+
+
+### Bug Fixes
+
+* SmallButton has no enabled param ([c4bb21c](https://github.com/lippeziny/cl0udly-mobile/commit/c4bb21ced14d5bfc53513f859e8888651bfd5034))
+
 ## [0.0.19](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.18...v0.0.19) (2026-12-28)
 
 
