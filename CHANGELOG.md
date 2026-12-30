@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.26-beta.3](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.26-beta.2...v0.0.26-beta.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **egress:** IP ring counts the tokens the free models used on the IP, not the clock ([c88fe7d](https://github.com/lippeziny/cl0udly-mobile/commit/c88fe7d94dcf7fd83d4e38e290926a3d666d5eac))
+* **egress:** keep the ring's pref and catalog lookups safe before the app is up ([591f9b5](https://github.com/lippeziny/cl0udly-mobile/commit/591f9b5d4d50357251757e345ccafb4265a91ea1))
+
 ## [0.0.26-beta.2](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.26-beta.1...v0.0.26-beta.2) (2026-12-30)
 
 
