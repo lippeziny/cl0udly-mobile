@@ -652,6 +652,10 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         val text = expandSlash(mega?.text ?: text)
         // fresh memory goes into the instructions before the request (the agent may have changed it in the last reply)
         if (prefs.memoryEnabled && !Graph.devices.isRemote) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Memory.sync() }
+        // what was sent and the epoch of this send, kept here so the catch (the server took the message before
+        // the connection dropped) can start the same watcher
+        var askRef: (suspend () -> Unit)? = null
+        var epoch = 0L
         try {
             // a regular chat keeps its files in a folder of its own: what was sent in, what the agent made
             val space = workspace(sessionId)
@@ -691,7 +695,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             }
             // counted before the server has the message: a very fast reply must still count as started
             val replies = chat(sessionId).messages.count { !it.info.isUser }
-            val epoch = startEpoch.merge(sessionId, 1L, Long::plus) ?: 1L
+            epoch = startEpoch.merge(sessionId, 1L, Long::plus) ?: 1L
+            askRef = ask
             ask()
             if (!internal || sessionId in resent || hopped.containsKey(sessionId)) {
                 Graph.scope.launch { runCatching { watchStart(sessionId, dir, replies, typed, atts, ask, epoch) } }
@@ -699,10 +704,11 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             }
         } catch (e: Exception) {
             // no answer, yet the server took it: sending it again by hand would double it
-            if (e is java.io.IOException && e !is app.ocmobile.api.ApiException && arrived(sessionId, dir, text, asked)) {
+            val retry = askRef
+            if (retry != null && epoch > 0 && e is java.io.IOException && e !is app.ocmobile.api.ApiException && arrived(sessionId, dir, text, asked)) {
                 val replies = chat(sessionId).messages.count { !it.info.isUser }
                 runCatching { chat(sessionId).load() }
-                Graph.scope.launch { watchStart(sessionId, dir, replies, typed, atts) }
+                Graph.scope.launch { runCatching { watchStart(sessionId, dir, replies, typed, atts, retry, epoch) } }
                 return
             }
             localId?.let { chat(sessionId).dropLocal(it) }
