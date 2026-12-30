@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.0.26-beta.2](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.26-beta.1...v0.0.26-beta.2) (2026-12-30)
+
+
+### Features
+
+* sync upstream v0.0.5 beta-3 ([09182a8](https://github.com/lippeziny/cl0udly-mobile/commit/09182a83ca168e309b50e0d5bc0c9e8cd699354c))
+
+
+### Bug Fixes
+
+* **chat:** start the watcher with its ask and epoch when the send drops after the server took it ([d8cf3ae](https://github.com/lippeziny/cl0udly-mobile/commit/d8cf3ae7d2106dfef741eef73e0e279a55efe3f9))
+
 ## [0.0.26-beta.1](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.25...v0.0.26-beta.1) (2026-12-29)
 
 
