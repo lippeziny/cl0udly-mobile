@@ -280,6 +280,7 @@ class RuntimeController(
             Jailbreak.install()
             var cameUp = false
             medic.starting()
+            PhoneFiles.serverStarting()
             val said = java.util.Collections.synchronizedList(ArrayList<String>())
             // exit-IP rotation (opencode-infinite): when a route is selected, its local proxy goes into the server
             val egressEnv = runCatching { Egress.prepareForServer() }.getOrDefault(emptyMap())
