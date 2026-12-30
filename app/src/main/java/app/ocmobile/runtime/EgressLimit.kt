@@ -81,7 +81,8 @@ object EgressLimit {
         if (info.str("role") != "assistant") return
         val provider = info.str("providerID") ?: return
         if (provider != "opencode") return
-        if (Team.cost(provider + "/" + info.str("modelID").orEmpty()) != "free") return
+        val cost = runCatching { Team.cost(provider + "/" + info.str("modelID").orEmpty()) }.getOrNull()
+        if (cost != "free") return
         // only a finished reply has its whole count
         if (info.obj("time")?.long("completed") == null) return
         val id = info.str("id") ?: return
@@ -93,11 +94,15 @@ object EgressLimit {
 
     /** Track of a session's exit IP; a helper's sub-session uses the lane of its parent chat. */
     private fun keyOf(sessionId: String): String {
-        if (!Graph.isPrefsReady() || sessionId.isBlank()) return MAIN
-        var lane = runCatching { LaneRouter.laneOf(sessionId) }.getOrDefault(0)
-        // a sub-session (team helper) lives wherever its parent chat lives
-        if (lane == 0) lane = runCatching { Graph.chats.session(sessionId)?.parentID }.getOrNull()
-            ?.takeIf { it.isNotBlank() }?.let { LaneRouter.laneOf(it) } ?: 0
+        // the app may not be up yet (unit tests): no lane then
+        val lane = runCatching {
+            if (!Graph.isPrefsReady() || sessionId.isBlank()) return@runCatching 0
+            var l = LaneRouter.laneOf(sessionId)
+            // a sub-session (team helper) lives wherever its parent chat lives
+            if (l == 0) l = Graph.chats.session(sessionId)?.parentID
+                ?.takeIf { it.isNotBlank() }?.let { LaneRouter.laneOf(it) } ?: 0
+            l
+        }.getOrDefault(0)
         return if (lane > 0) laneKey(lane) else MAIN
     }
 
