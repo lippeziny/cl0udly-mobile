@@ -9,6 +9,7 @@ import app.ocmobile.api.dbl
 import app.ocmobile.api.long
 import app.ocmobile.api.obj
 import app.ocmobile.api.str
+import app.ocmobile.runtime.EgressLimit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -92,6 +93,8 @@ class UsageTracker(
 
     private fun record(info: JsonObject, publish: Boolean = true) {
         if (info.str("role") != "assistant") return
+        // the IP ring counts real use: tokens of the free replies per exit IP (deduped there by message id)
+        EgressLimit.onMessage(info)
         val id = info.str("id") ?: return
         val provider = info.str("providerID") ?: return
         // OpenCode Go bills from its allowance and reports cost 0: price the tokens from the catalog instead
@@ -201,7 +204,7 @@ class UsageTracker(
                 for (m in msgs) if (!m.info.isUser) {
                     record(
                         buildJsonObject {
-                            put("role", "assistant"); put("id", m.info.id)
+                            put("role", "assistant"); put("id", m.info.id); put("sessionID", s.id)
                             m.info.cost?.let { put("cost", it) }
                             m.info.providerID?.let { put("providerID", it) }
                             m.info.modelID?.let { put("modelID", it) }

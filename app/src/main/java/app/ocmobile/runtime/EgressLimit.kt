@@ -1,50 +1,61 @@
 package app.ocmobile.runtime
 
 import app.ocmobile.Graph
+import app.ocmobile.api.long
+import app.ocmobile.api.obj
+import app.ocmobile.api.str
+import app.ocmobile.data.LaneRouter
+import app.ocmobile.data.Team
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.json.JsonObject
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Estimated consumption of the free-model limit for each exit IP: the main route and every per-chat lane
- * have their own track, so the ring follows the chat that is open.
+ * Use of the free-model limit on each exit IP: the main route and every per-chat lane have their own track,
+ * so the ring follows the chat that is open.
  *
- * The estimate is time-based: the average lifetime of recent exit IPs of that track that ended on a limit.
- * `Track.ratio` keeps counting past 100 % when an IP outlives the forecast, and the UI resets that track
- * to 0 % when the swap finishes and the new IP answers the probe.
+ * What moves it is real use: the tokens of finished replies from OpenCode's own free models on that IP since
+ * it came up. Time alone does not. Every time the limit hits, the use the IP had taken becomes a sample;
+ * the average of the recent samples is what one IP is expected to hold, and the ring is the share of it
+ * already used. Past 100 % means the IP is outliving the forecast. The UI reads `EgressLimit.state`;
+ * a clean answer (new IP up, or a reply that got through) clears the blinking and a different IP starts at 0.
  */
 object EgressLimit {
-    const val DEFAULT_MS = 1_800_000L
-    const val MAX_SAMPLES = 5
-    private const val MIN_LIFETIME_MS = 30_000L
-    private const val MIN_SAMPLE_MS = 60_000L
-    private const val MAX_SAMPLE_MS = 21_600_000L
-
     /** Key of the main route's exit IP (lane 0). */
     const val MAIN = "main"
     /** Key of chat lane [index] (1..Egress.CHAT_LANES). */
     fun laneKey(index: Int): String = "lane:$index"
 
-    /** One exit IP's history: when it started, how long IPs like it lasted on average, and whether it hit the limit. */
+    private const val MAX_SAMPLES = 8
+    private const val MAX_COUNTED = 500
+    /** Stored tracks from this format on count tokens; older ones held milliseconds of IP lifetime. */
+    private const val FORMAT = 2
+
+    /** One exit IP's history: who it is, the tokens used on it, what recent IPs held, and whether it hit the limit. */
     data class Track(
         val limited: Boolean = false,
         val ip: String = "",
         val startedAt: Long = 0L,
-        val avgMs: Long = DEFAULT_MS,
+        /** Tokens of free-model replies counted on this IP since it started. */
+        val consumed: Long = 0L,
+        /** Tokens each recent IP had taken when its limit hit. */
         val samples: List<Long> = emptyList(),
+        /** Message id to the tokens already counted for it: a repeated event (reconnect, backfill) never adds twice. */
+        val counted: Map<String, Long> = emptyMap(),
     ) {
-        /** Unclamped: time on this IP divided by the average lifetime. 1.1 = 110 %. */
-        fun ratio(now: Long = System.currentTimeMillis()): Float {
-            if (startedAt <= 0L) return 0f
-            return ((now - startedAt).toFloat() / avgMs).coerceAtLeast(0f)
-        }
+        /** Tokens one IP of this track holds before the limit, averaged over the recent ones; 0 while none was seen. */
+        val avgTokens: Long get() = if (samples.isEmpty()) 0L else samples.sum() / samples.size
+
+        /** Unclamped share of the learned allowance: 1.1 = 110 %. 0 until a limit has shown its size. */
+        fun ratio(): Float = if (avgTokens <= 0L) 0f else consumed.toFloat() / avgTokens
 
         /** 0..1 for the arc. */
-        fun progress(now: Long = System.currentTimeMillis()): Float = ratio(now).coerceIn(0f, 1f)
+        fun progress(): Float = ratio().coerceIn(0f, 1f)
 
         /** Whole percent shown inside the ring; it can pass 100 while an IP outlives the forecast. */
-        fun percent(now: Long = System.currentTimeMillis()): Int = (ratio(now) * 100f).toInt().coerceIn(0, 999)
+        fun percent(): Int = (ratio() * 100f).toInt().coerceIn(0, 999)
     }
 
     private val _state = MutableStateFlow<Map<String, Track>>(emptyMap())
@@ -62,31 +73,74 @@ object EgressLimit {
 
     fun track(key: String = MAIN): Track = state.value[key] ?: Track()
 
-    /** Object-level alias used by existing callers; delegates to the main route's track. */
-    fun progress(now: Long = System.currentTimeMillis()): Float = track(MAIN).progress(now)
+    /**
+     * A finished reply from OpenCode's built-in free models: its tokens count toward the IP of the chat's
+     * track. Paid models, subscriptions and other providers do not spend the free allowance.
+     */
+    fun onMessage(info: JsonObject) {
+        if (info.str("role") != "assistant") return
+        val provider = info.str("providerID") ?: return
+        if (provider != "opencode") return
+        if (Team.cost(provider + "/" + info.str("modelID").orEmpty()) != "free") return
+        // only a finished reply has its whole count
+        if (info.obj("time")?.long("completed") == null) return
+        val id = info.str("id") ?: return
+        val tokens = info.obj("tokens")?.let { t ->
+            t.long("total") ?: ((t.long("input") ?: 0L) + (t.long("output") ?: 0L) + (t.long("reasoning") ?: 0L))
+        } ?: 0L
+        onReply(id, info.str("sessionID").orEmpty(), tokens)
+    }
 
-    /** A chat just hit the free-model limit on [key]'s current IP. */
-    fun onLimit(key: String = MAIN, now: Long = System.currentTimeMillis()) {
+    /** Track of a session's exit IP; a helper's sub-session uses the lane of its parent chat. */
+    private fun keyOf(sessionId: String): String {
+        if (!Graph.isPrefsReady() || sessionId.isBlank()) return MAIN
+        var lane = runCatching { LaneRouter.laneOf(sessionId) }.getOrDefault(0)
+        // a sub-session (team helper) lives wherever its parent chat lives
+        if (lane == 0) lane = runCatching { Graph.chats.session(sessionId)?.parentID }.getOrNull()
+            ?.takeIf { it.isNotBlank() }?.let { LaneRouter.laneOf(it) } ?: 0
+        return if (lane > 0) laneKey(lane) else MAIN
+    }
+
+    /** Tokens of the reply [id] on the IP of [sessionId]'s chat: added once, however many times the event comes. */
+    fun onReply(id: String, sessionId: String, tokens: Long) {
+        if (id.isBlank() || tokens <= 0L) return
+        val key = keyOf(sessionId)
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val t = _state.value[key] ?: Track(startedAt = System.currentTimeMillis())
+            val had = t.counted[id]
+            if (had != null && had >= tokens) return
+            val added = tokens - (had ?: 0L)
+            val counted = LinkedHashMap<String, Long>()
+            counted.putAll(t.counted)
+            counted[id] = tokens
+            while (counted.size > MAX_COUNTED) counted.remove(counted.keys.first())
+            // a reply that got through means the IP answers again: stop the blinking
+            _state.value = _state.value + (key to t.copy(
+                limited = false,
+                consumed = t.consumed + added,
+                counted = counted,
+            ))
+            persistLocked()
+        }
+    }
+
+    /** A chat just hit the free-model limit on [key]'s current IP: what that IP took is what an IP holds. */
+    fun onLimit(key: String = MAIN) {
         synchronized(lock) {
             ensureLoadedLocked()
             val t = _state.value[key] ?: Track()
             if (t.limited) return
-            val lifetime = now - t.startedAt
-            val all = _state.value.toMutableMap()
-            all[key] = if (t.ip.isNotBlank() && t.startedAt > 0L && lifetime >= MIN_LIFETIME_MS) {
-                val samples = (t.samples + lifetime).takeLast(MAX_SAMPLES)
-                t.copy(limited = true, samples = samples, avgMs = averageOf(samples))
-            } else {
-                t.copy(limited = true)
-            }
-            _state.value = all
+            val samples = if (t.consumed > 0L) (t.samples + t.consumed).takeLast(MAX_SAMPLES) else t.samples
+            _state.value = _state.value + (key to t.copy(limited = true, samples = samples))
             persistLocked()
         }
     }
 
     /**
-     * The IP answered cleanly: stop blinking and (re)start the timer on this IP. A different IP from the one
-     * tracked before starts again at 0 %; the average keeps the lifetime of the recent ones (the last one included).
+     * The IP answered cleanly: stop blinking and start counting from zero on it. A different IP from the one
+     * tracked before starts again at 0 %; the learned samples and the messages already counted stay, so old
+     * replies coming back from a reload are not counted a second time.
      */
     fun onClean(ip: String, key: String = MAIN, now: Long = System.currentTimeMillis()) {
         synchronized(lock) {
@@ -94,9 +148,7 @@ object EgressLimit {
             val t = _state.value[key] ?: Track()
             if (!t.limited && t.ip == ip && t.startedAt > 0L) return
             val started = if (now > 0L) now else System.currentTimeMillis()
-            val all = _state.value.toMutableMap()
-            all[key] = t.copy(limited = false, ip = ip, startedAt = started)
-            _state.value = all
+            _state.value = _state.value + (key to t.copy(limited = false, ip = ip, startedAt = started, consumed = 0L))
             persistLocked()
         }
     }
@@ -134,27 +186,26 @@ object EgressLimit {
     }
 
     private fun parseTrack(o: JSONObject): Track {
-        val arr = o.optJSONArray("samples")
+        val current = o.optInt("format", 1) >= FORMAT
         val samples = ArrayList<Long>()
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                val v = runCatching { arr.getLong(i) }.getOrNull()
-                if (v != null) samples.add(v)
+        val counted = LinkedHashMap<String, Long>()
+        if (current) {
+            o.optJSONArray("samples")?.let { arr ->
+                for (i in 0 until arr.length()) runCatching { arr.getLong(i) }.getOrNull()?.let { samples.add(it) }
+            }
+            o.optJSONObject("counted")?.let { c ->
+                for (k in c.keys()) c.optLong(k, 0L).takeIf { it > 0L }?.let { counted[k] = it }
             }
         }
-        val kept = samples.takeLast(MAX_SAMPLES)
         return Track(
             limited = o.optBoolean("limited", false),
             ip = o.optString("ip", ""),
             startedAt = o.optLong("startedAt", 0L),
-            avgMs = averageOf(kept),
-            samples = kept,
+            consumed = if (current) o.optLong("consumed", 0L) else 0L,
+            samples = samples.takeLast(MAX_SAMPLES),
+            counted = counted.entries.toList().takeLast(MAX_COUNTED).associateTo(LinkedHashMap()) { it.key to it.value },
         )
     }
-
-    private fun averageOf(samples: List<Long>): Long =
-        if (samples.isEmpty()) DEFAULT_MS
-        else (samples.sum() / samples.size).coerceIn(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
 
     private fun persistLocked() {
         runCatching {
@@ -162,11 +213,16 @@ object EgressLimit {
             _state.value.forEach { (key, t) ->
                 val arr = JSONArray()
                 t.samples.forEach { arr.put(it) }
+                val counted = JSONObject()
+                t.counted.forEach { (id, n) -> counted.put(id, n) }
                 tracks.put(key, JSONObject()
+                    .put("format", FORMAT)
                     .put("ip", t.ip)
                     .put("startedAt", t.startedAt)
                     .put("limited", t.limited)
-                    .put("samples", arr))
+                    .put("consumed", t.consumed)
+                    .put("samples", arr)
+                    .put("counted", counted))
             }
             Graph.prefs.egressLimit = if (_state.value.isEmpty()) "" else JSONObject().put("tracks", tracks).toString()
         }
