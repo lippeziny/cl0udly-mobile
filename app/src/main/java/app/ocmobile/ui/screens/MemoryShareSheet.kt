@@ -94,7 +94,7 @@ fun MemoryShareSheet(onDismiss: () -> Unit) {
                         }
                     }
                     sync.lastAt > 0L -> "Last synced · " + clock.format(Date(sync.lastAt)) to false
-                    else -> if (auto) "Waiting for the first sync…" else "Automatic sync is off" to false
+                    else -> if (auto) "Waiting for the first sync…" to false else "Automatic sync is off" to false
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Txt(status.first, size = 14.sp, color = if (status.second) c.danger else c.textDim, modifier = Modifier.weight(1f), lineHeight = 19.sp)
