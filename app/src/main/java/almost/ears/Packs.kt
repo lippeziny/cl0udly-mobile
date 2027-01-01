@@ -49,7 +49,7 @@ class Packs(private val dir: File) {
         try {
             GZIPInputStream(gz.inputStream().buffered(1 shl 16)).use { i -> part.outputStream().buffered(1 shl 16).use { o -> i.copyTo(o, 1 shl 16) } }
             to.delete()
-            if (!part.renameTo(to)) throw IOException("Couldn't save $name")
+            if (!part.renameTo(to)) throw IOException("Couldn't save $name") // i18n-ignore
         } finally { part.delete(); gz.delete() }
     }
 

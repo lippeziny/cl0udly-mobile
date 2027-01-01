@@ -6,6 +6,7 @@ import app.ocmobile.ui.theme.kimiLike
 import android.content.Intent
 import android.net.Uri
 import android.speech.RecognizerIntent
+import almost.ears.LiveText
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.animateColorAsState
@@ -429,7 +430,7 @@ fun ComposerHost(
                 else {
                     val down = rememberScrollState()
                     androidx.compose.runtime.LaunchedEffect(down.maxValue) { down.animateScrollTo(down.maxValue, tween(Mo.SMALL, easing = Mo.Out)) }
-                    almost.ears.LiveText(
+                    LiveText(
                         state.text.trimEnd(), said, TextStyle(color = c.text, fontSize = size, fontFamily = Oc.body), c.textDim,
                         { dict.level() }, !dict.settling, app.ocmobile.ui.theme.rememberMotionEnabled(), Modifier.fillMaxWidth().verticalScroll(down).padding(end = 18.dp),
                     )

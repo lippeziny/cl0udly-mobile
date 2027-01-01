@@ -7,7 +7,7 @@ T=$(mktemp -d)
 S=https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models
 for f in silero_vad.onnx en-ru-uk.tzf; do curl -fsSL "$S/$f.gz" | gunzip > "$T/$f"; done
 javac -d "$T" check/almost/ears/Native.java
-LIB=$(ls target/release/libears.so target/release/libears.dylib 2>/dev/null | head -1)
+LIB=target/release/libears.so; [ -f "$LIB" ] || LIB=target/release/libears.dylib
 say() { espeak-ng -v "$1" -s 140 -w "$T/a.wav" "$2"; ffmpeg -v error -y -i "$T/a.wav" -af apad=pad_dur=0.5 -ar 16000 -ac 1 -bitexact "$T/b.wav"; java -cp "$T" almost.ears.Native "$LIB" "$T/en-ru-uk.tzf" "$T/silero_vad.onnx" "$1" "$T/b.wav"; }
 en=$(say en "The weather is good today and we are going to the river"); echo "en: $en"
 ru=$(say ru "Сегодня хорошая погода и мы идём на реку"); echo "ru: $ru"

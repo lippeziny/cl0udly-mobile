@@ -58,7 +58,7 @@ fun LiveText(before: String, words: List<Said>, style: TextStyle, pale: Color, l
     }
     LaunchedEffect(words) { do { withFrameMillis { now = clock() } } while (shown.any { now - it.at < RISE }) }
     // the moving words are left out of the text itself and drawn over their places
-    val moving by remember(words, motion) { derivedStateOf { if (!motion) emptySet() else words.indices.filterTo(HashSet()) { i -> shown.getOrNull(i)?.let { now - it.at < RISE } == true } } }
+    val moving by remember(words, motion) { derivedStateOf<Set<Int>> { if (!motion) emptySet() else words.indices.filterTo(HashSet()) { i -> shown.getOrNull(i)?.let { now - it.at < RISE } == true } } }
     val starts = IntArray(words.size)
     val text = buildAnnotatedString {
         append(before)

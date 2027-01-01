@@ -31,7 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.imageResource
+import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -52,16 +52,16 @@ import kotlin.math.sin
 private class Part(val x: Float, val y: Float, val w: Float, val h: Float, val frames: Int)
 
 // counted by tools/ink-cover/octopus_sheets.py
-private val BODY = Part(0.4374f, 0.0537f, 0.4732f, 0.8569f, 1)
-private val MIC = Part(0.3181f, 0.2942f, 0.2922f, 0.3340f, 8)
-private val PEN = Part(0.2127f, 0.4076f, 0.4076f, 0.3777f, 8)
-private val BAT = Part(0.1213f, 0.0000f, 0.4871f, 0.4533f, 8)
-private val SPARK = Part(0.6203f, 0.0258f, 0.3817f, 0.4612f, 8)
+private val P_BODY = Part(0.4039f, 0.0498f, 0.4664f, 0.8588f, 1)
+private val P_MIC = Part(0.2789f, 0.2951f, 0.2905f, 0.3333f, 8)
+private val P_PEN = Part(0.1736f, 0.4109f, 0.4074f, 0.3750f, 8)
+private val P_BAT = Part(0.0822f, 0.0000f, 0.4826f, 0.4491f, 8)
+private val P_SPARK = Part(0.5787f, 0.0266f, 0.4213f, 0.4641f, 8)
 
-private val INK = Color(0xFF141413)
-private val PALE = Color(0xFF8D8A80)
-private val PAPER = Color(0xFFF0EEE6)
-private val PAPER_LINE = Color(0xFFD6D3C9)
+private val DEMO_INK = Color(0xFF141413)
+private val DEMO_PALE = Color(0xFF8D8A80)
+private val DEMO_PAPER = Color(0xFFF0EEE6)
+private val DEMO_LINE = Color(0xFFD6D3C9)
 
 /**
  * The octopus from the release picture shows what is new, one thing after another: it speaks into the microphone and
@@ -107,23 +107,23 @@ fun OctopusDemo(modifier: Modifier = Modifier) {
         }
     }
     val sparkling = Winter.season
-    BoxWithConstraints(modifier.fillMaxWidth().clip(Oc.round(28.dp)).background(PAPER)) {
+    BoxWithConstraints(modifier.fillMaxWidth().clip(Oc.round(28.dp)).background(DEMO_PAPER)) {
         val all = maxWidth
         val side = minOf(all * 0.82f, 320.dp)
         Box(Modifier.fillMaxWidth().height(side + 24.dp)) {
             Canvas(Modifier.size(side).offset(x = all - side, y = 12.dp)) {
                 val f = if (motion) frame else 0
-                if (sparkling) piece(spark, SPARK, f)
+                if (sparkling) piece(spark, P_SPARK, f)
                 // the working arm moves, the others wait; each starts from the same place, so nothing jumps
-                piece(body, BODY, 0)
-                piece(bat, BAT, if (scene == 2) f else 0)
-                piece(pen, PEN, if (scene == 1) f else 0)
-                piece(mic, MIC, if (scene == 0) f else 0)
+                piece(body, P_BODY, 0)
+                piece(bat, P_BAT, if (scene == 2) f else 0)
+                piece(pen, P_PEN, if (scene == 1) f else 0)
+                piece(mic, P_MIC, if (scene == 0) f else 0)
             }
             Box(Modifier.width(all * 0.47f).offset(x = 20.dp, y = 30.dp).graphicsLayer { alpha = sheet.value; translationY = (1f - sheet.value) * 8.dp.toPx() }) {
-                val big = TextStyle(color = INK, fontSize = 19.sp, lineHeight = 25.sp, fontFamily = Oc.body, fontWeight = FontWeight.Medium)
+                val big = TextStyle(color = DEMO_INK, fontSize = 19.sp, lineHeight = 25.sp, fontFamily = Oc.body, fontWeight = FontWeight.Medium)
                 when (scene) {
-                    0 -> LiveText("", words, big, PALE, { if (motion) abs(sin(frame * 0.9f)) else 0f }, motion && words.size < say.count { it == ' ' } + 1, motion)
+                    0 -> LiveText("", words, big, DEMO_PALE, { if (motion) abs(sin(frame * 0.9f)) else 0f }, motion && words.size < say.count { it == ' ' } + 1, motion)
                     1 -> NameScene(fixed)
                     else -> LevelScene(level, motion)
                 }
@@ -149,10 +149,10 @@ private fun NameScene(fixed: Boolean) {
     val up by animateFloatAsState(if (fixed) 1f else 0f, tween(Mo.MEDIUM, delayMillis = 180, easing = Mo.Out), label = "name")
     androidx.compose.foundation.layout.Column {
         Box {
-            Txt("cloudly", size = 24.sp, color = androidx.compose.ui.graphics.lerp(INK, PALE, line), raw = true)
-            Canvas(Modifier.matchParentSize()) { if (line > 0f) drawLine(INK, Offset(0f, size.height * 0.56f), Offset(size.width * line, size.height * 0.52f), 2.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round) }
+            Txt("cloudly", size = 24.sp, color = androidx.compose.ui.graphics.lerp(DEMO_INK, DEMO_PALE, line), raw = true)
+            Canvas(Modifier.matchParentSize()) { if (line > 0f) drawLine(DEMO_INK, Offset(0f, size.height * 0.56f), Offset(size.width * line, size.height * 0.52f), 2.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round) }
         }
-        Txt("cl0udly", Modifier.graphicsLayer { alpha = up; translationY = (1f - up) * 8.dp.toPx() }, size = 30.sp, weight = FontWeight.Bold, color = INK, raw = true)
+        Txt("cl0udly", Modifier.graphicsLayer { alpha = up; translationY = (1f - up) * 8.dp.toPx() }, size = 30.sp, weight = FontWeight.Bold, color = DEMO_INK, raw = true)
     }
 }
 
@@ -161,17 +161,17 @@ private fun NameScene(fixed: Boolean) {
 private fun LevelScene(level: Int, motion: Boolean) {
     androidx.compose.foundation.layout.Column {
         listOf("Scout", "Builder", "Checker").forEachIndexed { i, name ->
-            Txt(name, size = 15.sp, color = INK, weight = FontWeight.Medium)
+            Txt(name, size = 15.sp, color = DEMO_INK, weight = FontWeight.Medium)
             val full by animateFloatAsState(if (motion) level.toFloat() else 2f, tween(Mo.MEDIUM, delayMillis = i * 60, easing = Mo.Out), label = "deep")
             Canvas(Modifier.width(96.dp).height(20.dp)) {
                 val gap = 5.dp.toPx(); val w = (size.width - gap * 2) / 3; val h = 6.dp.toPx()
                 repeat(3) { k ->
-                    drawRoundRect(PAPER_LINE, Offset(k * (w + gap), 2.dp.toPx()), Size(w, h), CornerRadius(h / 2))
+                    drawRoundRect(DEMO_LINE, Offset(k * (w + gap), 2.dp.toPx()), Size(w, h), CornerRadius(h / 2))
                     val a = (full - k).coerceIn(0f, 1f)
-                    if (a > 0f) drawRoundRect(INK, Offset(k * (w + gap), 2.dp.toPx()), Size((w * a).coerceAtLeast(h), h), CornerRadius(h / 2))
+                    if (a > 0f) drawRoundRect(DEMO_INK, Offset(k * (w + gap), 2.dp.toPx()), Size((w * a).coerceAtLeast(h), h), CornerRadius(h / 2))
                 }
             }
         }
-        Txt(listOf("Low", "Medium", "High")[(if (motion) level else 2) - 1], size = 15.sp, color = PALE)
+        Txt(listOf("Low", "Medium", "High")[(if (motion) level else 2) - 1], size = 15.sp, color = DEMO_PALE)
     }
 }
