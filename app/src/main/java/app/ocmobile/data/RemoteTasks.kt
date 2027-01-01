@@ -5,6 +5,9 @@ import app.ocmobile.Graph
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -102,6 +105,18 @@ object RemoteTasks {
 
     private fun localName(): String = Graph.prefs.userName.ifBlank { Build.MODEL ?: "Phone" }
 
+    private fun httpPeer(method: String, peer: Peer, path: String, body: JSONObject? = null, timeoutMs: Int = 15_000): JSONObject {
+        var last: IOException? = null
+        for (base in peer.allUrls) {
+            try {
+                val out = http(method, base.trimEnd('/') + path, peer.token, body, timeoutMs)
+                if (base != peer.url) PairedPhones.setWorking(peer.id, base)
+                return out
+            } catch (e: IOException) { last = e }
+        }
+        throw last ?: IOException("No address for ${peer.label}")
+    }
+
     private fun http(method: String, url: String, token: String, body: JSONObject? = null, timeoutMs: Int = 15_000): JSONObject {
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
@@ -134,10 +149,26 @@ object RemoteTasks {
         val peers = PairedPhones.peers.value
         val map = HashMap<String, Boolean>()
         withContext(Dispatchers.IO) {
-            peers.forEach { p ->
-                val ok = runCatching { http("GET", p.url.trimEnd('/') + "/clx/info", p.token, timeoutMs = 3_000); true }.getOrDefault(false)
-                map[p.id] = ok
-                if (ok) PairedPhones.touch(p.id)
+            coroutineScope {
+                peers.map { p ->
+                    async {
+                        var ok = false
+                        for (u in p.allUrls) {
+                            val info = runCatching { http("GET", u.trimEnd('/') + "/clx/info", p.token, timeoutMs = 3_500) }.getOrNull()
+                            if (info != null && info.optString("name").isNotBlank()) {
+                                ok = true
+                                PairedPhones.setWorking(p.id, u)
+                                info.optJSONArray("urls")?.let { arr ->
+                                    val list = (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+                                    if (list.isNotEmpty()) PairedPhones.mergeUrls(p.id, list)
+                                }
+                                break
+                            }
+                        }
+                        if (ok) PairedPhones.touch(p.id)
+                        p.id to ok
+                    }
+                }.awaitAll().forEach { map[it.first] = it.second }
             }
         }
         _online.value = map
@@ -157,7 +188,7 @@ object RemoteTasks {
                 if (!agent.isNullOrBlank()) put("agent", agent)
                 if (!directory.isNullOrBlank()) put("directory", directory)
             }
-            val res = withContext(Dispatchers.IO) { http("POST", peer.url.trimEnd('/') + "/clx/task", peer.token, body, timeoutMs = 20_000) }
+            val res = withContext(Dispatchers.IO) { httpPeer("POST", peer, "/clx/task", body, timeoutMs = 20_000) }
             val remoteId = res.optString("id").ifBlank { localId }
             val sessionId = res.optString("sessionId").takeIf { it.isNotBlank() && it != "null" }
             val status = res.optString("status", "running").let { if (it == "queued") "running" else it }
@@ -182,7 +213,7 @@ object RemoteTasks {
             val peer = PairedPhones.peers.value.firstOrNull { it.id == cur.peerId } ?: return
             if (cur.remoteId.isBlank()) return
             try {
-                val j = http("GET", peer.url.trimEnd('/') + "/clx/task/" + cur.remoteId, peer.token, timeoutMs = 10_000)
+                val j = httpPeer("GET", peer, "/clx/task/" + cur.remoteId, timeoutMs = 10_000)
                 val st = j.optString("status", "running")
                 val out = j.optString("output")
                 val err = j.optString("error")

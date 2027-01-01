@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- scheduled tasks: ring on time (Android 12+ asks the user once in Settings) -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- the newest photos in the "+" sheet, read straight from the media store (RecentPhotos) -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -404,8 +406,20 @@
         </activity-alias>
 
         <receiver android:name=".data.Scheduler$Receiver" android:exported="false">
-            <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /></intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
         </receiver>
+        <!-- a scheduled task runs here, awake and in the foreground, until the agent is done -->
+        <service
+            android:name=".data.ScheduledRunService"
+            android:exported="false"
+            android:stopWithTask="false" />
         <!-- a widget's settings, from the pencil on the home screen or its own button -->
         <activity android:name=".ui.WidgetSetup" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="" android:label="@string/widget_setup" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" /></intent-filter>

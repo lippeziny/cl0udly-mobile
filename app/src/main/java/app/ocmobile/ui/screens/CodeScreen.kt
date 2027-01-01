@@ -101,6 +101,7 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
     val share by RemoteShare.state.collectAsState()
     val rtasks by RemoteTasks.tasks.collectAsState()
     val online by RemoteTasks.online.collectAsState()
+    val memSync by app.ocmobile.data.MemorySync.state.collectAsState()
     var addPhone by remember { mutableStateOf(false) }
     var shareSheet by remember { mutableStateOf(false) }
     val ts by Tailscale.state.collectAsState()
@@ -188,6 +189,7 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
                             "Tailscale",
                             subtitle = when {
                                 Graph.prefs.tailscaleKey.isBlank() -> "Optional · reachable away from home"
+                                !Graph.prefs.tailscaleEnabled -> "Off · tap to turn on"
                                 ts.online -> "Connected · " + ts.host.ifBlank { ts.ip }
                                 ts.starting -> ts.message.ifBlank { "Connecting…" }
                                 ts.message.isNotBlank() -> ts.message
@@ -209,8 +211,15 @@ fun CodeScreen(nav: Nav, onMenu: () -> Unit) {
                             PhoneRow(p, online[p.id] == true, { sendPeer = p }, { peerMenu = p })
                         }
                         SettingsRow(
-                            "Share memory",
-                            subtitle = "Send or pull memory between paired phones",
+                            "Shared memory",
+                            subtitle = when {
+                                !Graph.prefs.memorySyncAuto -> "Automatic sync off · send or pull by hand"
+                                peers.isEmpty() -> "Pair a phone to share memory automatically"
+                                memSync.syncing -> "Syncing…"
+                                memSync.peers.isNotEmpty() && memSync.peers.any { it.ok } -> "Synced automatically" + (if (memSync.lastAt > 0) " · " + shortAgo(memSync.lastAt) + " ago" else "")
+                                memSync.peers.isNotEmpty() -> "Automatic sync on · " + memSync.peers.first().message
+                                else -> "Automatic sync on"
+                            },
                             icon = Ic.Share,
                             onClick = { memorySheet = true },
                         )
@@ -467,6 +476,18 @@ private fun CodenameSheet(title: String, value: String, hint: String, onSave: (S
 @Composable
 private fun PhoneRow(p: Peer, online: Boolean, onClick: () -> Unit, onLong: () -> Unit) {
     val c = Oc.c
+    val host = p.url.removePrefix("http://").substringBefore(':')
+    val link = when {
+        host.startsWith("100.") -> "Tailscale"
+        host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.") -> "Wi-Fi"
+        else -> host
+    }
+    val extra = if (p.codename.isNotBlank() && p.codename != p.name) p.name + " · " else ""
+    val state = when {
+        online -> "Online · " + link
+        p.lastSeen > 0 -> "Offline · seen " + shortAgo(p.lastSeen) + " ago"
+        else -> "Offline · not reached yet"
+    }
     Row(
         Modifier.fillMaxWidth().background(c.surface).tap(scale = 1f, onLongClick = onLong, onClick = onClick).padding(horizontal = 18.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -477,8 +498,7 @@ private fun PhoneRow(p: Peer, online: Boolean, onClick: () -> Unit, onLong: () -
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Txt(p.label, size = 16.sp, maxLines = 1)
-            val extra = if (p.codename.isNotBlank() && p.codename != p.name) p.name + " · " else ""
-            Txt((if (online) "" else "Offline · ") + extra + p.url.removePrefix("http://"), size = 13.sp, color = c.textDim, maxLines = 1, raw = true)
+            Txt(extra + state, size = 13.sp, color = c.textDim, maxLines = 1)
         }
         Box(Modifier.size(9.dp).clip(CircleShape).then(if (online) Modifier.background(c.text) else Modifier.border(1.5.dp, c.textDim, CircleShape)))
     }
@@ -550,8 +570,10 @@ private fun SharePhoneSheet(onDismiss: () -> Unit) {
 private fun TailscaleSheet(onDismiss: () -> Unit) {
     val c = Oc.c
     val ts by Tailscale.state.collectAsState()
-    var key by remember { mutableStateOf(Graph.prefs.tailscaleKey) }
-    val saved = Graph.prefs.tailscaleKey.isNotBlank()
+    val prefs = Graph.prefs
+    var key by remember { mutableStateOf(prefs.tailscaleKey) }
+    val saved = prefs.tailscaleKey.isNotBlank()
+    var enabled by remember { mutableStateOf(prefs.tailscaleEnabled) }
     OcSheet(onDismiss, "Tailscale", skipHalf = false) {
         Column(
             Modifier.imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
@@ -560,14 +582,25 @@ private fun TailscaleSheet(onDismiss: () -> Unit) {
             Txt("Optional. With a Tailscale key this phone joins your tailnet while Share this phone is on, so paired phones reach it from anywhere. Without a key sharing stays on the local network.", size = 16.sp, color = c.textDim, lineHeight = 22.sp)
             OcTextField(key, { key = it }, placeholder = "tskey-auth-… or tskey-api-…", password = true, mono = true)
             Txt("An auth key (tskey-auth-…) connects directly. An API access token (tskey-api-…) creates a one-use auth key only when the node needs to log in.", size = 14.sp, color = c.textDim, lineHeight = 20.sp)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    Txt("Use Tailscale", size = 16.sp)
+                    Txt("Turn off to keep this phone only on the local network. The key stays saved.", size = 14.sp, color = c.textDim, lineHeight = 20.sp)
+                }
+                OcSwitch(enabled) {
+                    enabled = it
+                    Tailscale.setEnabled(it)
+                }
+            }
             if (saved) {
                 val line = when {
+                    !enabled -> "Off · Tailscale won't connect"
                     ts.online -> "Connected · " + ts.host.ifBlank { ts.ip }
                     ts.starting -> ts.message.ifBlank { "Connecting…" }
                     ts.message.isNotBlank() -> ts.message
                     else -> "Saved · connects while Share this phone is on"
                 }
-                Txt(line, size = 15.sp, color = if (ts.message.isNotBlank() && !ts.online && !ts.starting) c.danger else c.textDim)
+                Txt(line, size = 15.sp, color = if (ts.message.isNotBlank() && !ts.online && !ts.starting && enabled) c.danger else c.textDim)
             }
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

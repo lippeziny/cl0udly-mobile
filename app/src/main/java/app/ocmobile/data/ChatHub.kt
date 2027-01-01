@@ -157,7 +157,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     /** Tasks cut off when the server stopped: the chat offers to continue or cancel. */
     val interrupted = MutableStateFlow(prefs.interruptedIds.split(',').filter { it.isNotBlank() }.toSet())
 
-    private fun saveBusy() { prefs.busyIds = statuses.value.filterValues { it != "idle" }.keys.joinToString(",") }
+    private fun saveBusy() {
+        val busy = statuses.value.filterValues { it != "idle" }
+        prefs.busyIds = busy.keys.joinToString(",")
+        // also on disk: a chat that is working when the app or the phone dies is picked up again
+        busy.keys.forEach { markWorking(it) }
+    }
 
     fun dismissInterrupted(id: String) {
         interrupted.update { it - id }
@@ -172,11 +177,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     }
 
     /** [was] busy before the stop and is idle now: if the last reply is unfinished or cut off, it was interrupted. */
-    private suspend fun findInterrupted(was: Set<String>, nowBusy: Set<String>) {
+    private suspend fun findInterrupted(was: Set<String>, nowBusy: Set<String>): Set<String> {
         val found = was.filter { it !in nowBusy && it in all.value && !isIncognito(it) }.filter { id ->
             val last = runCatching { api.messages(id, session(id)?.directory, 4) }.getOrNull()?.lastOrNull { !it.info.isUser }?.info
             last == null || last.time.completed == null || last.error != null
         }
+        val picked = HashSet<String>()
         if (found.isNotEmpty()) {
             interrupted.update { it + found }
             prefs.interruptedIds = interrupted.value.joinToString(",")
@@ -184,9 +190,10 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             // but not over and over: a task that brings the server down every time would never end
             if (prefs.autoResume) found.forEach { id ->
                 val n = resumed[id] ?: 0
-                if (n < 2) { runCatching { resumeInterrupted(Graph.app, id) }; resumed[id] = n + 1 }
+                if (n < 2) { runCatching { resumeInterrupted(Graph.app, id) }; resumed[id] = n + 1; picked += id }
             }
         }
+        return picked
     }
 
     fun start() {
@@ -202,6 +209,9 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             Graph.devices.activeId.drop(1).collect {
                 queueFlow.value = Queue(); chats.clear(); all.value = emptyMap(); sessions.value = emptyList(); statuses.value = emptyMap()
                 permissions.value = emptyList(); questions.value = emptyList(); retries.value = emptyMap(); loaded.value = false
+                // another server: its chats are not this server's pending work
+                retryJobs.values.forEach { it.cancel() }; retryJobs.clear(); autoRetryN.clear(); autoRetrySince.clear()
+                childNudge.clear(); nudgedParents.clear(); clearContinuity()
             }
         }
         // the chats of the last time are there at once, before the server is up
@@ -310,7 +320,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             // before the cut-off tasks go on: they become busy, and the list from before that would say they aren't
             statuses.value = settled(stBefore, statuses.value, st)
             saveBusy()
-            findInterrupted(wasBusy, statuses.value.keys)
+            val picked = findInterrupted(wasBusy, statuses.value.keys)
+            resumePending(statuses.value.keys, picked, wasBusy)
         } catch (_: Exception) { }
     }
 
@@ -338,6 +349,9 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
 
     /** Deletes an incognito session and forgets it. */
     suspend fun dropIncognito(id: String) {
+        cancelAutoRetry(id, forgetCount = true)
+        childNudge.remove(id)
+        markIdle(id)
         val dir = session(id)?.directory
         runCatching { api.deleteSession(id, dir) }
         dropWorkspace(id, dir)
@@ -367,7 +381,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             delay(4200)
             if (undo.value === u) undo.value = null
             if (undone) return@launch
-            ids.forEach { id -> runCatching { api.deleteSession(id, dirs[id]) }; dropWorkspace(id, dirs[id]); LaneRouter.forget(id); forget(id) }
+            ids.forEach { id ->
+                cancelAutoRetry(id, forgetCount = true)
+                childNudge.remove(id)
+                markIdle(id)
+                runCatching { api.deleteSession(id, dirs[id]) }; dropWorkspace(id, dirs[id]); LaneRouter.forget(id); forget(id)
+            }
             leaving -= ids.toSet()
             refreshSessions()
         }
@@ -395,7 +414,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             "session.created", "session.updated" -> p.obj("info")?.let {
                 runCatching { OcJson.decodeFromJsonElement(Session.serializer(), it) }.getOrNull()?.let(::upsert)
             }
-            "session.deleted" -> p.obj("info")?.str("id")?.let { id -> all.update { it - id }; changeQueue { it.drop(id) }; publish() }
+            "session.deleted" -> p.obj("info")?.str("id")?.let { id -> cancelAutoRetry(id, true); childNudge.remove(id); markIdle(id); all.update { it - id }; changeQueue { it.drop(id) }; publish() }
             "session.status" -> {
                 val id = p.str("sessionID") ?: return
                 val t = p.obj("status")?.str("type") ?: return
@@ -404,7 +423,8 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 statuses.update { if (t == "idle") it - id else it + (id to t) }
                 saveBusy()
                 if (t != "idle" && id in interrupted.value) dismissInterrupted(id)
-                if (t == "idle" && was != null) finished(id)
+                if (t == "idle" && retryJobs[id]?.isActive != true && !rotationPending(id) && !lastError.containsKey(id)) markIdle(id)
+                if (t == "idle" && was != null) finished(id) else if (t == "idle" && !lastError.containsKey(id)) nudgeParent(id)
                 val st = p.obj("status")
                 if (t == "retry" && st != null) {
                     val a = st.obj("action")
@@ -416,9 +436,9 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                     // a 429 from Copilot is retried by OpenCode rather than failed
                     if (st.str("message")?.contains(ToolCallFix.COPILOT_CAPPED) == true && prefs.providerId == FreeModels.COPILOT_ID)
                         fallToFree(id, FreeModels.COPILOT_ID, "Copilot") // i18n-ignore
-                } else retries.update { it - id }
+                } else if (t != "idle" || retryJobs[id]?.isActive != true) retries.update { it - id }
             }
-            "session.idle" -> p.str("sessionID")?.let { id -> val was = statuses.value[id]; statuses.update { it - id }; saveBusy(); if (was != null) finished(id) }
+            "session.idle" -> p.str("sessionID")?.let { id -> val was = statuses.value[id]; statuses.update { it - id }; saveBusy(); if (retryJobs[id]?.isActive != true && !rotationPending(id)) markIdle(id); if (was != null) finished(id) else if (!lastError.containsKey(id)) nudgeParent(id) }
             "permission.asked" -> {
                 val r = parsePermission(p)
                 // the mode already allows this: answer ourselves, don't bother the user (old sessions, agent rules)
@@ -448,9 +468,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                 if (cut != null && msg != null && moveOn(cut, msg)) return
                 // Copilot's month is used up: carry on with the model that needs no account
                 val sid = p.str("sessionID")
+                val errName = p.obj("error")?.str("name")
                 // a free model's limit: with egress rotation on, the message goes again over a new exit IP
-                val rotated = if (sid != null && msg != null && Limits.isLimit(p.obj("error")?.str("name"), msg)) rotateAndRetry(sid) else false
+                val rotated = if (sid != null && msg != null && Limits.isLimit(errName, msg)) rotateAndRetry(sid, gaveUp = true) else false
                 if (msg != null && !rotated) toasts.tryEmit(readable(msg))
+                // a dropped connection or a server that is not there: tried again on its own once it is back
+                if (sid != null && msg != null && !rotated && !Limits.isLimit(errName, msg) && Limits.transient(msg)) scheduleAutoRetry(sid, I18n.t("Waiting for the connection…"))
                 if (!rotated && sid != null && msg?.contains(ToolCallFix.COPILOT_CAPPED) == true && prefs.providerId == FreeModels.COPILOT_ID)
                     fallToFree(sid, FreeModels.COPILOT_ID, "Copilot")
                 if (foreground) {
@@ -604,6 +627,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         val asked = System.currentTimeMillis()
         stalled.update { it - sessionId }
         lastError.remove(sessionId)
+        // a message going out for real ends any automatic retry waiting for this chat
+        if (sessionId !in retrySending) {
+            retryJobs.remove(sessionId)?.cancel()
+            autoRetryN.remove(sessionId); autoRetrySince.remove(sessionId)
+        }
+        if (retries.value.containsKey(sessionId)) retries.update { it - sessionId }
         // a Mega search: the risk notice on the first one, its instructions and web rules on every message
         val mega = MegaSearch.prepare(sessionId, text, internal)
         // the bubble first, in the same frame the input empties: the rules below may wait on the network
@@ -698,6 +727,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
             epoch = startEpoch.merge(sessionId, 1L, Long::plus) ?: 1L
             askRef = ask
             ask()
+            markWorking(sessionId)
             if (!internal || sessionId in resent || hopped.containsKey(sessionId)) {
                 Graph.scope.launch { runCatching { watchStart(sessionId, dir, replies, typed, atts, ask, epoch) } }
                 Graph.scope.launch { watchSilence(sessionId, replies) }
@@ -926,6 +956,12 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     /** The stop button: quietly, with no error sound, no double knock, no sad or happy cloud. */
     suspend fun stop(id: String) {
         val now = System.currentTimeMillis()
+        // stop means stop: nothing retries this chat on its own, and helpers it was waiting for are not nudged
+        cancelAutoRetry(id, forgetCount = true)
+        childNudge.remove(id)
+        childNudge.keys.toList().forEach { k -> if (childNudge[k] == id) childNudge.remove(k) }
+        nudgedParents.remove(id)
+        markIdle(id)
         // stop means stop: what waited for the end of this task doesn't start on its own
         changeQueue { it.hold(id) }
         stoppedAt[id] = now
@@ -955,13 +991,22 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     private fun finished(id: String) {
         if (!Graph.devices.isRemote) Graph.scope.launch { Widgets.catchUp() }
         if (stoppedByHand(id)) { stoppedAt.remove(id); return }
+        // a turn that ended well: the retry chain is done and this chat is no longer pending on disk
+        if (!lastError.containsKey(id)) {
+            cancelAutoRetry(id, forgetCount = true)
+            autoRetryN.remove(id); autoRetrySince.remove(id)
+            markIdle(id)
+        }
         // a failed reply also ends with "idle": don't let it turn the sad reaction into a happy one
         val was = app.ocmobile.ui.components.MascotSignals.outcome
         if (!(was != null && !was.ok && was.sessionId == id && System.currentTimeMillis() - was.at < 3000))
             app.ocmobile.ui.components.MascotSignals.outcome = app.ocmobile.ui.components.Outcome(ok = true, sessionId = id)
         if (isIncognito(id)) return
         // a helper of the open chat counts as the open chat; its own end is never worth a dot or a banner
-        if (all.value[id]?.parentID?.isNotBlank() == true) return
+        if (all.value[id]?.parentID?.isNotBlank() == true) {
+            if (!lastError.containsKey(id)) nudgeParent(id) else childNudge.remove(id)
+            return
+        }
         val looking = onScreen(id)
         if (!looking) doneUnseen.update { it + id }
         // a Mega search pauses between steps (a hint, the report): only its end is worth a notification
@@ -1023,6 +1068,13 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
     /** Chats stopped by a free limit, waiting for the next exit IP: every one of them goes again when it exists. */
     private val limitWaiting = LinkedHashSet<String>()
     private val limitRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Chats in [limitWaiting] that had already ended on the error (a helper that gave up): they are sent again. */
+    private val limitGaveUp = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** A limit error is waiting for its new exit IP: the chat is not finished, it is about to go again. */
+    private fun rotationPending(id: String): Boolean = synchronized(limitWaiting) { id in limitWaiting }
+    /** A helper resumed after a limit, and the parent chat to nudge once it finishes. */
+    private val childNudge = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val nudgedParents = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /**
      * A free model hit its limit: when the exit route is on (Settings → New IP) the route is swapped for a fresh
@@ -1031,21 +1083,23 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * False when rotation is off, spent for this message, or the model is not a free OpenCode one: the caller then
      * hops to another free model as before.
      */
-    private fun rotateAndRetry(id: String): Boolean {
+    private fun rotateAndRetry(id: String, gaveUp: Boolean = false): Boolean {
         if (Egress.isProbe(id)) return false
         if (prefs.egressPreset == "off" || !prefs.egressAuto) return false
         val cur = prefs.providerId + "/" + prefs.modelId
         if (prefs.providerId != "opencode" || Team.cost(cur) != "free") return false
-        if (all.value[id]?.parentID?.isNotBlank() == true || MegaSearch.isMega(id)) return false
+        if (MegaSearch.isMega(id)) return false
         val n = rotateTried[id] ?: 0
-        if (n >= 3) return false
+        if (n >= 5) return false
         val now = System.currentTimeMillis()
         while (true) {
             val t = rotateTimes.peekFirst() ?: break
             if (now - t > 10 * 60_000L) rotateTimes.pollFirst() else break
         }
-        if (rotateTimes.size >= 12) return false
+        if (rotateTimes.size >= 30) return false
         rotateTried[id] = n + 1
+        // a helper that already ended on the limit stops retrying by itself: it has to be sent again
+        if (gaveUp) limitGaveUp.add(id) else limitGaveUp.remove(id)
         var start = false
         synchronized(limitWaiting) {
             limitWaiting.add(id)
@@ -1066,10 +1120,20 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
                         for ((lane, ids) in pending.groupBy { LaneRouter.laneOf(it) }) {
                             val lead = if (id in ids) id else ids.first()
                             val ok = if (lane > 0) Egress.rotateLane(lane, lead) else Egress.rotate(lead)
-                            if (!ok) { if (failed == null) failed = ids.first(); continue }
+                            if (!ok) {
+                                if (failed == null) failed = ids.first()
+                                ids.forEach { limitGaveUp.remove(it) }
+                                continue
+                            }
                             rotateTimes.addLast(System.currentTimeMillis())
                             ids.forEach { waiting ->
-                                runCatching { resumeOnNewIp(waiting) }
+                                val gave = limitGaveUp.remove(waiting)
+                                // OpenCode keeps retrying a helper whose status is still "retry": rotating its exit
+                                // is enough and sending it again would double the work. Only a helper that already
+                                // ended on the error is sent on, and its parent goes on when the helper finishes.
+                                val child = all.value[waiting]?.parentID?.isNotBlank() == true
+                                if (child && gave) all.value[waiting]?.parentID?.takeIf { it.isNotBlank() }?.let { p -> childNudge[waiting] = p }
+                                if (!child || gave) runCatching { resumeOnNewIp(waiting) }
                             }
                             if (lane > 0) {
                                 runCatching { LaneServers.ensure(lane) }
@@ -1091,6 +1155,192 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
         return true
     }
 
+
+    // ---------- automatic continuation: dropped connections, server restarts, helpers coming back ----------
+
+    private val autoBackoff = longArrayOf(3_000, 8_000, 20_000, 45_000, 90_000, 180_000)
+    private val autoRetryMax = 6
+    private val resumeMax = 8
+    private val retryJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val autoRetryN = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    /** When the failure being retried happened: a reply completed after it means the chat already went on. */
+    private val autoRetrySince = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** A retry worker is inside send() for this chat: send() must not cancel the worker's own job. */
+    private val retrySending = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Chats that were working, with the moment they were first seen working, kept on disk (continuity.json). */
+    private val continuity = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var continuityLoaded = false
+
+    /** Whether the chat ended with a finished answer at/after [since]: then there is nothing to pick up again. */
+    private suspend fun answeredSince(id: String, since: Long): Boolean {
+        val tail = runCatching { api.messages(id, session(id)?.directory, 6) }.getOrNull() ?: return false
+        val lastAny = tail.lastOrNull() ?: return false
+        if (lastAny.info.isUser) return false
+        val last = tail.lastOrNull { !it.info.isUser }?.info ?: return false
+        return last.error == null && last.time.completed != null && last.time.completed >= since
+    }
+
+    /** Drops a pending automatic retry of [id] (manual stop, chat deleted, or a real message going out). */
+    @Synchronized
+    private fun cancelAutoRetry(id: String, forgetCount: Boolean = false) {
+        if (id !in retrySending) retryJobs.remove(id)?.cancel()
+        if (forgetCount) { autoRetryN.remove(id); autoRetrySince.remove(id) }
+        retries.update { it - id }
+    }
+
+    /**
+     * Waits for the runtime, backs off and sends the chat on by itself. One worker per chat; the banner shows
+     * through [retries]. [since] is the moment the failure (or the last known busy state) happened; the worker
+     * gives up if the chat already has a finished answer newer than that.
+     */
+    @Synchronized
+    private fun scheduleAutoRetry(id: String, why: String, max: Int = autoRetryMax, since: Long = System.currentTimeMillis()) {
+        if (id.isBlank() || Graph.devices.isRemote) return
+        if (id in leaving || stoppedByHand(id) || isIncognito(id) || HiddenSessions.has(id) || Egress.isProbe(id) || MegaSearch.isMega(id)) return
+        if (id in stopping.keys) return
+        if (retryJobs[id]?.isActive == true) return
+        if ((autoRetryN[id] ?: 0) >= max) { retries.update { it - id }; markIdle(id); return }
+        markWorking(id)
+        autoRetrySince.putIfAbsent(id, since)
+        retries.update { it + (id to RetryInfo(why, null, null, null)) }
+        val job = Graph.scope.launch {
+            val me = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
+            var sent = false
+            try {
+                while (true) {
+                    if (stoppedByHand(id) || id in leaving || isIncognito(id) || Egress.isProbe(id)) break
+                    val n = autoRetryN[id] ?: 0
+                    if (n >= max) break
+                    delay(autoBackoff[n.coerceAtMost(autoBackoff.size - 1)])
+                    if (stoppedByHand(id) || id in leaving || isIncognito(id) || Egress.isProbe(id)) break
+                    // server restarting or phone offline: wait for it, a few hours at most
+                    var waited = 0L
+                    while (Graph.runtime.state.value !is app.ocmobile.runtime.RuntimeState.Running && waited < 6 * 3600_000L) {
+                        delay(2_000); waited += 2_000
+                        if (stoppedByHand(id) || id in leaving) break
+                    }
+                    if (Graph.runtime.state.value !is app.ocmobile.runtime.RuntimeState.Running) break
+                    if (stoppedByHand(id) || id in leaving || isIncognito(id) || Egress.isProbe(id)) break
+                    if (statuses.value[id] != null) { sent = true; break } // running again on its own
+                    if (answeredSince(id, autoRetrySince[id] ?: since)) { markIdle(id); break }
+                    autoRetryN[id] = n + 1
+                    val parent = all.value[id]?.parentID?.takeIf { it.isNotBlank() }
+                    if (parent != null) childNudge[id] = parent
+                    retrySending.add(id)
+                    val r = runCatching { resumeOnNewIp(id) }
+                    retrySending.remove(id)
+                    if (r.isSuccess) { sent = true; break }
+                }
+            } finally {
+                retrySending.remove(id)
+                if (me != null && retryJobs[id] === me) retryJobs.remove(id)
+                if (!sent) retries.update { it - id }
+                if ((autoRetryN[id] ?: 0) >= max) {
+                    autoRetryN.remove(id); autoRetrySince.remove(id); markIdle(id)
+                }
+            }
+        }
+        retryJobs[id] = job
+        if (!job.isActive && retryJobs[id] === job) retryJobs.remove(id)
+    }
+
+    /** A helper that gave up on a limit and finished after resuming: its parent chat goes on if it is waiting idle. */
+    private fun nudgeParent(child: String) {
+        val parent = childNudge.remove(child) ?: return
+        if (parent == child || Graph.devices.isRemote) return
+        if (stoppedByHand(parent) || isIncognito(parent) || HiddenSessions.has(parent) || MegaSearch.isMega(parent) || Egress.isProbe(parent)) return
+        if (parent in stopping.keys || retryJobs[parent]?.isActive == true) return
+        if (session(parent) == null || statuses.value[parent] != null) return
+        if (!nudgedParents.add(parent)) return
+        Graph.scope.launch {
+            try {
+                // the helper's result lands in the parent's task call a moment after the child's idle
+                delay(1_200)
+                if (stoppedByHand(parent) || parent in stopping.keys || statuses.value[parent] != null) return@launch
+                if (session(parent) == null || retryJobs[parent]?.isActive == true) return@launch
+                send(Graph.app, parent, I18n.t("A helper task was interrupted by the rate limit and has resumed. Continue from where you stopped."), emptyList(), internal = true)
+            } catch (_: Exception) {
+            } finally { nudgedParents.remove(parent) }
+        }
+    }
+
+    // ---------- continuity on disk: which chats were working before the app or the server stopped ----------
+
+    private fun continuityFile() = java.io.File(Graph.app.filesDir, "continuity.json")
+
+    private fun loadContinuity(): MutableMap<String, Long> {
+        synchronized(continuity) {
+            if (!continuityLoaded) {
+                continuityLoaded = true
+                runCatching {
+                    val f = continuityFile()
+                    if (f.exists()) {
+                        val o = org.json.JSONObject(f.readText())
+                        o.keys().forEach { k -> val t = o.optLong(k, 0L); if (t > 0L) continuity[k] = t }
+                    }
+                }
+            }
+            return continuity
+        }
+    }
+
+    private fun saveContinuity() {
+        synchronized(continuity) {
+            runCatching {
+                val o = org.json.JSONObject()
+                continuity.forEach { (k, v) -> o.put(k, v) }
+                continuityFile().writeText(o.toString())
+            }
+        }
+    }
+
+    private fun markWorking(id: String) {
+        if (id.isBlank() || Graph.devices.isRemote || HiddenSessions.has(id) || Egress.isProbe(id) || MegaSearch.isMega(id) || isIncognito(id)) return
+        synchronized(continuity) {
+            val m = loadContinuity()
+            if (m[id] == null) { m[id] = System.currentTimeMillis(); saveContinuity() }
+        }
+    }
+
+    private fun markIdle(id: String) {
+        synchronized(continuity) {
+            val m = loadContinuity()
+            if (m.remove(id) != null) saveContinuity()
+        }
+    }
+
+    private fun clearContinuity() {
+        synchronized(continuity) {
+            val m = loadContinuity()
+            if (m.isNotEmpty()) { m.clear(); saveContinuity() }
+        }
+    }
+
+    /**
+     * Chats that were working when the app or the server stopped and are idle now: the ones whose last turn did
+     * not finish are picked up by themselves (backoff, capped), never after a manual stop. A helper whose parent
+     * was also working is left to the parent's own continuation.
+     */
+    private suspend fun resumePending(busy: Set<String>, skip: Set<String>, legacy: Set<String>) {
+        if (!prefs.autoResume) return
+        val stored = synchronized(continuity) { loadContinuity().toMap() }
+        val pending = LinkedHashMap<String, Long>()
+        stored.forEach { (k, v) -> pending[k] = v }
+        legacy.forEach { id -> if (id.isNotBlank() && id !in pending) pending[id] = 0L }
+        for ((id, was) in pending) {
+            if (id in busy || id in skip) continue
+            if (id in leaving || stoppedByHand(id) || isIncognito(id) || HiddenSessions.has(id) || Egress.isProbe(id) || MegaSearch.isMega(id)) continue
+            if (retryJobs[id]?.isActive == true) continue
+            val s = all.value[id]
+            if (s == null) { markIdle(id); continue }
+            // the parent's own continuation covers the helper too
+            val parent = s.parentID?.takeIf { it.isNotBlank() }
+            if (parent != null && parent in pending) continue
+            val since = if (was > 0L) was else System.currentTimeMillis()
+            if (answeredSince(id, since)) { markIdle(id); continue }
+            scheduleAutoRetry(id, I18n.t("Waiting for the connection…"), resumeMax, since)
+        }
+    }
 
     /** What the hop says: the reason, when the model gave one. */
     private fun hopText(from: String, why: String, to: String) = when {
@@ -1140,7 +1390,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
 
     private fun canHop(id: String): Boolean {
         val cur = prefs.providerId + "/" + prefs.modelId
-        return prefs.providerId == "opencode" && Team.cost(cur) == "free" && all.value[id]?.parentID?.isNotBlank() != true && !MegaSearch.isMega(id) && (hopped[id].orEmpty() + cur).size <= 4
+        return prefs.autoSwitchModel && prefs.providerId == "opencode" && Team.cost(cur) == "free" && all.value[id]?.parentID?.isNotBlank() != true && !MegaSearch.isMega(id) && (hopped[id].orEmpty() + cur).size <= 4
     }
 
     /**
@@ -1192,6 +1442,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * and resend the last message. With none, the retry card stays and offers the free options.
      */
     private fun fallToFree(id: String, capped: String, name: String) {
+        if (!prefs.autoSwitchModel) return
         if (switching.get() > 0) return
         switching.incrementAndGet()
         Graph.scope.launch {

@@ -16,6 +16,25 @@ object Limits {
     /** Whether an error is about a used-up allowance rather than something broken. */
     fun isLimit(name: String?, message: String): Boolean = re.containsMatchIn(message) || name?.contains("RateLimit", true) == true
 
+    private val transientRe = Regex(
+        "connection|timeout|timed out|network|\\bdns\\b|socket|unable to connect|unreachable|econnreset|etimedout|enotfound|eai_again|" +
+            "fetch failed|connection closed|broken pipe|all fibers interrupted|server error|bad gateway|service unavailable|gateway timeout|" +
+            "overloaded|temporarily unavailable|\\b5\\d\\d\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Whether an error looks like a dropped connection or a server that was not there: worth trying again
+     * by itself once the network or the server is back. A used-up allowance is not transient (it needs a new exit IP).
+     */
+    fun transient(msg: String?): Boolean {
+        val m = msg?.trim().orEmpty()
+        if (m.isEmpty() || isLimit(null, m)) return false
+        val lower = m.lowercase()
+        if (lower.contains("aborted") || lower.contains("cancel") || lower.contains("stopped by")) return false
+        return transientRe.containsMatchIn(lower)
+    }
+
     /**
      * Whether a free model that is being retried should be left for another: at once when its allowance is used up,
      * after the third try when it just doesn't answer. OpenCode itself keeps trying the same one for hours.

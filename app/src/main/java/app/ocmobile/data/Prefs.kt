@@ -225,6 +225,7 @@ class Prefs(ctx: Context) {
     var brainPrune by str("brain_prune", "8000")       // tool output cut to head and tail above this many characters; 0 keeps it
     var updateAuto by bool("update_auto", true)          // check GitHub releases on launch
     var autoResume by bool("auto_resume", true)           // a task cut off by a stopped server continues by itself
+    var autoSwitchModel by bool("auto_switch_model", false) // hop to another free model when the current one hits a limit / won't answer
     var phoneTools by bool("phone_tools", true)          // "phone" MCP: the agent can act on this phone
     var phoneFree by bool("phone_free", false)           // it acts without asking each time
     var phoneFreeAll by bool("phone_free_all", false)    // also deletes, installs and gives permissions without asking
@@ -428,9 +429,14 @@ class Prefs(ctx: Context) {
     var remoteShareOn by bool("remote_share_on", false)
     var remoteShareToken by str("remote_share_token", "")
     var tailscaleKey by str("tailscale_key", "")
+    /** Use Tailscale while sharing: off keeps sharing on the local network only and stops tailscaled. */
+    var tailscaleEnabled by bool("tailscale_enabled", true)
     var remotePeersJson by str("remote_peers", "[]")
     var remoteTasksJson by str("remote_tasks", "[]")
-
+    /** Keep memory files in sync with paired phones automatically. */
+    var memorySyncAuto by bool("memory_sync_auto", true)
+    /** Per-peer last synced memory content hashes: {"<peerId>":{"<file>":"<hash>"}} */
+    var memorySyncLedger by str("memory_sync_ledger", "")
     /** This phone's codename among paired phones (empty: use the phone name). */
     var deviceCodename by str("device_codename", "")
     /** Report crashes and WARP failures to GitHub automatically, with a model-written cause and fix. */

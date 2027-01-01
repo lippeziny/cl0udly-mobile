@@ -1,5 +1,9 @@
 package app.ocmobile.ui.screens
 
+import android.app.AlarmManager
+import android.content.Context
+import android.content.Intent
+import android.os.Build
 import androidx.compose.animation.core.tween
 import app.ocmobile.ui.theme.Mo
 
@@ -74,6 +78,14 @@ fun ScheduledScreen(nav: Nav, onMenu: () -> Unit) {
     Box(Modifier.fillMaxSize().screenBackdrop("ScheduledScreen1")) {
         Column(Modifier.fillMaxSize()) {
             TopBar("Scheduled tasks", left = { app.ocmobile.ui.components.MenuBtn(onMenu) })
+            if (!exactAllowed(ctx)) Box(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).sheetCard()
+                    .tap {
+                        runCatching {
+                            ctx.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, android.net.Uri.parse("package:" + ctx.packageName)))
+                        }
+                    }.padding(14.dp),
+            ) { Txt("Tasks may start a few minutes late. Allow exact alarms so they ring on time.", size = 13.sp, color = c.textDim) }
             if (tasks.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     EmptyState(Ic.Clock2, "No scheduled tasks yet", "Run a prompt on a schedule, like a daily summary of your project.")
@@ -249,6 +261,13 @@ private fun DeviceChip(text: String, selected: Boolean, onClick: () -> Unit) {
 
 /** Days of the week as in [java.util.Calendar], from the one the week starts with here. */
 private fun weekDays(): List<Int> = java.util.Calendar.getInstance().firstDayOfWeek.let { f -> List(7) { (f - 1 + it) % 7 + 1 } }
+
+/** Android 12+ lets the user refuse exact alarms; before that they are always allowed. */
+private fun exactAllowed(ctx: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+    val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return true
+    return runCatching { am.canScheduleExactAlarms() }.getOrDefault(true)
+}
 
 private fun dayName(d: Int, short: Boolean): String = java.time.DayOfWeek.of((d + 5) % 7 + 1).getDisplayName(
     if (short) java.time.format.TextStyle.SHORT_STANDALONE else java.time.format.TextStyle.FULL_STANDALONE, java.util.Locale.forLanguageTag(app.ocmobile.data.I18n.code),

@@ -18,9 +18,10 @@ import org.json.JSONObject
  *
  * What moves it is real use: the tokens of finished replies from OpenCode's own free models on that IP since
  * it came up. Time alone does not. Every time the limit hits, the use the IP had taken becomes a sample;
- * the average of the recent samples is what one IP is expected to hold, and the ring is the share of it
- * already used. Past 100 % means the IP is outliving the forecast. The UI reads `EgressLimit.state`;
- * a clean answer (new IP up, or a reply that got through) clears the blinking and a different IP starts at 0.
+ * the most recent sample (the last IP that actually hit the limit) is what one IP is expected to hold, so
+ * the forecast adapts as soon as a fuller IP is seen, and the ring is the share of it already used, capped
+ * at 100 %. The UI reads `EgressLimit.state`; a clean answer (new IP up, or a reply that got through)
+ * clears the blinking, and only a genuinely different IP starts consumed at 0.
  */
 object EgressLimit {
     /** Key of the main route's exit IP (lane 0). */
@@ -28,7 +29,7 @@ object EgressLimit {
     /** Key of chat lane [index] (1..Egress.CHAT_LANES). */
     fun laneKey(index: Int): String = "lane:$index"
 
-    private const val MAX_SAMPLES = 8
+    private const val MAX_SAMPLES = 12
     private const val MAX_COUNTED = 500
     /** Stored tracks from this format on count tokens; older ones held milliseconds of IP lifetime. */
     private const val FORMAT = 2
@@ -45,17 +46,21 @@ object EgressLimit {
         /** Message id to the tokens already counted for it: a repeated event (reconnect, backfill) never adds twice. */
         val counted: Map<String, Long> = emptyMap(),
     ) {
-        /** Tokens one IP of this track holds before the limit, averaged over the recent ones; 0 while none was seen. */
-        val avgTokens: Long get() = if (samples.isEmpty()) 0L else samples.sum() / samples.size
+        /**
+         * Tokens one IP of this track is expected to hold before the limit: the most recent sample (the last
+         * IP that hit the limit), so a fuller IP immediately raises the allowance; 0 while none was seen.
+         * The name is kept for existing consumers.
+         */
+        val avgTokens: Long get() = samples.lastOrNull() ?: 0L
 
-        /** Unclamped share of the learned allowance: 1.1 = 110 %. 0 until a limit has shown its size. */
-        fun ratio(): Float = if (avgTokens <= 0L) 0f else consumed.toFloat() / avgTokens
+        /** Share of the learned allowance, clamped to 0..1: 1 = 100 %. 0 until a limit has shown its size. */
+        fun ratio(): Float = if (avgTokens <= 0L) 0f else (consumed.toFloat() / avgTokens).coerceIn(0f, 1f)
 
         /** 0..1 for the arc. */
         fun progress(): Float = ratio().coerceIn(0f, 1f)
 
-        /** Whole percent shown inside the ring; it can pass 100 while an IP outlives the forecast. */
-        fun percent(): Int = (ratio() * 100f).toInt().coerceIn(0, 999)
+        /** Whole percent shown inside the ring, never above 100. */
+        fun percent(): Int = (ratio() * 100f).toInt().coerceIn(0, 100)
     }
 
     private val _state = MutableStateFlow<Map<String, Track>>(emptyMap())
@@ -143,17 +148,28 @@ object EgressLimit {
     }
 
     /**
-     * The IP answered cleanly: stop blinking and start counting from zero on it. A different IP from the one
-     * tracked before starts again at 0 %; the learned samples and the messages already counted stay, so old
-     * replies coming back from a reload are not counted a second time.
+     * The IP answered cleanly: stop blinking. Only a different IP from the one tracked before starts again
+     * at 0 %; a clean probe on the same IP keeps its consumed count and start time (just stops the blinking
+     * or, on a fresh track, notes when it started). The learned samples and the messages already counted
+     * always stay, so old replies coming back from a reload are not counted a second time.
      */
     fun onClean(ip: String, key: String = MAIN, now: Long = System.currentTimeMillis()) {
         synchronized(lock) {
             ensureLoadedLocked()
             val t = _state.value[key] ?: Track()
-            if (!t.limited && t.ip == ip && t.startedAt > 0L) return
             val started = if (now > 0L) now else System.currentTimeMillis()
-            _state.value = _state.value + (key to t.copy(limited = false, ip = ip, startedAt = started, consumed = 0L))
+            if (t.ip != ip) {
+                // genuinely new exit IP: usage starts from zero, the samples are kept for the forecast
+                _state.value = _state.value + (key to t.copy(limited = false, ip = ip, startedAt = started, consumed = 0L))
+                persistLocked()
+                return
+            }
+            if (!t.limited && t.startedAt > 0L) return
+            // same IP: keep what it already consumed, just clear the blink and make sure it has a start time
+            _state.value = _state.value + (key to t.copy(
+                limited = false,
+                startedAt = if (t.startedAt > 0L) t.startedAt else started,
+            ))
             persistLocked()
         }
     }
@@ -196,7 +212,10 @@ object EgressLimit {
         val counted = LinkedHashMap<String, Long>()
         if (current) {
             o.optJSONArray("samples")?.let { arr ->
-                for (i in 0 until arr.length()) runCatching { arr.getLong(i) }.getOrNull()?.let { samples.add(it) }
+                for (i in 0 until arr.length()) {
+                    // a non-positive sample would make the forecast 0 % or invalid: drop it
+                    runCatching { arr.getLong(i) }.getOrNull()?.takeIf { it > 0L }?.let { samples.add(it) }
+                }
             }
             o.optJSONObject("counted")?.let { c ->
                 for (k in c.keys()) c.optLong(k, 0L).takeIf { it > 0L }?.let { counted[k] = it }
@@ -206,7 +225,7 @@ object EgressLimit {
             limited = o.optBoolean("limited", false),
             ip = o.optString("ip", ""),
             startedAt = o.optLong("startedAt", 0L),
-            consumed = if (current) o.optLong("consumed", 0L) else 0L,
+            consumed = if (current) o.optLong("consumed", 0L).coerceAtLeast(0L) else 0L,
             samples = samples.takeLast(MAX_SAMPLES),
             counted = counted.entries.toList().takeLast(MAX_COUNTED).associateTo(LinkedHashMap()) { it.key to it.value },
         )
