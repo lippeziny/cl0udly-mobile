@@ -5,6 +5,9 @@ import app.ocmobile.Graph
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -134,10 +137,26 @@ object RemoteTasks {
         val peers = PairedPhones.peers.value
         val map = HashMap<String, Boolean>()
         withContext(Dispatchers.IO) {
-            peers.forEach { p ->
-                val ok = runCatching { http("GET", p.url.trimEnd('/') + "/clx/info", p.token, timeoutMs = 3_000); true }.getOrDefault(false)
-                map[p.id] = ok
-                if (ok) PairedPhones.touch(p.id)
+            coroutineScope {
+                peers.map { p ->
+                    async {
+                        var ok = false
+                        for (u in p.allUrls) {
+                            val info = runCatching { http("GET", u.trimEnd('/') + "/clx/info", p.token, timeoutMs = 3_500) }.getOrNull()
+                            if (info != null && info.optString("name").isNotBlank()) {
+                                ok = true
+                                PairedPhones.setWorking(p.id, u)
+                                info.optJSONArray("urls")?.let { arr ->
+                                    val list = (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+                                    if (list.isNotEmpty()) PairedPhones.mergeUrls(p.id, list)
+                                }
+                                break
+                            }
+                        }
+                        if (ok) PairedPhones.touch(p.id)
+                        p.id to ok
+                    }
+                }.awaitAll().forEach { map[it.first] = it.second }
             }
         }
         _online.value = map

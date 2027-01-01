@@ -145,9 +145,13 @@ object RemoteShare {
         val urls = if (running) shareUrls() else emptyList()
         val tok = token()
         val name = phoneName()
-        val payloads = urls.map { url ->
-            "cl0udly://pair?url=${Uri.encode(url)}&token=${Uri.encode(tok)}&name=${Uri.encode(name)}&kind=phone"
-        }
+        // one payload lists every address this phone answers on (Wi-Fi and Tailscale), so pairing works
+        // wherever the two phones can reach each other — not only on the network that was up at pairing time
+        val payloads = if (urls.isEmpty()) emptyList() else listOf(
+            urls.joinToString("&") { "url=${Uri.encode(it)}" }.let { q ->
+                "cl0udly://pair?$q&token=${Uri.encode(tok)}&name=${Uri.encode(name)}&kind=phone"
+            }
+        )
         _state.value = State(
             enabled = Graph.prefs.remoteShareOn,
             running = running,
@@ -315,6 +319,7 @@ object RemoteShare {
             put("screen", if (pm?.isInteractive == true) "on" else "off")
             put("locked", km?.isKeyguardLocked ?: false)
             put("server", if (Graph.runtime.state.value is RuntimeState.Running) "running" else "stopped")
+            put("urls", org.json.JSONArray().apply { if (running) shareUrls().forEach { put(it) } })
             put("egress", JSONObject().apply {
                 put("preset", eg.preset)
                 put("phase", eg.phase)

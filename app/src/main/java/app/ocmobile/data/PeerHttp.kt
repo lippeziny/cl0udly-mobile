@@ -3,6 +3,7 @@ package app.ocmobile.data
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -12,11 +13,26 @@ object PeerHttp {
     suspend fun post(peer: Peer, path: String, body: JSONObject, timeoutMs: Int = 30_000): JSONObject = request("POST", peer, path, body, timeoutMs)
 
     suspend fun request(method: String, peer: Peer, path: String, body: JSONObject? = null, timeoutMs: Int = 15_000): JSONObject = withContext(Dispatchers.IO) {
-        val c = (URL(peer.url.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
+        var last: IOException? = null
+        for (base in peer.allUrls) {
+            try {
+                val out = requestAt(method, base, peer.token, path, body, timeoutMs)
+                if (base != peer.url) PairedPhones.setWorking(peer.id, base)
+                return@withContext out
+            } catch (e: IOException) {
+                // that address is gone (old Wi-Fi IP, Tailscale down): try the next one this phone was known by
+                last = e
+            }
+        }
+        throw last ?: IOException("No address for ${peer.label}")
+    }
+
+    private fun requestAt(method: String, base: String, token: String, path: String, body: JSONObject?, timeoutMs: Int): JSONObject {
+        val c = (URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = minOf(timeoutMs, 10_000)
             readTimeout = timeoutMs
-            setRequestProperty("Authorization", "Bearer " + peer.token)
+            setRequestProperty("Authorization", "Bearer " + token)
             setRequestProperty("Accept", "application/json")
             if (body != null) {
                 doOutput = true
@@ -31,7 +47,7 @@ object PeerHttp {
                 val msg = runCatching { JSONObject(text).optString("error") }.getOrNull().orEmpty()
                 error(msg.ifBlank { "HTTP $code" })
             }
-            if (text.isBlank()) JSONObject() else JSONObject(text)
+            return if (text.isBlank()) JSONObject() else JSONObject(text)
         } finally {
             c.disconnect()
         }
