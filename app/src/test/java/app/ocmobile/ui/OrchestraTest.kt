@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -170,4 +171,21 @@ class OrchestraTest {
     @Test fun snake() = show("game-snake") { CloudSnake() }
     @Test fun fly() = show("game-fly", "light") { FlyingCloud() }
     @Test fun four() = show("game-four", "light") { ConnectFour() }
+
+    private fun said(text: String, sure: Int) = text.split(' ').mapIndexed { i, w -> almost.ears.Said(w, i < sure) }
+    @Composable private fun Spoken(dark: Boolean) = androidx.compose.foundation.layout.Column(Modifier.padding(20.dp)) {
+        almost.ears.LiveText("", said("Сделай экран спокойнее и покажи мне, что вышло", 5), androidx.compose.ui.text.TextStyle(color = Oc.c.text, fontSize = androidx.compose.ui.unit.TextUnit(18f, androidx.compose.ui.unit.TextUnitType.Sp), fontFamily = Oc.body), Oc.c.textDim, { 0.5f }, true, true, Modifier)
+        androidx.compose.foundation.layout.Row {
+            almost.ears.OrbMood.entries.forEach { m ->
+                val pics = androidx.compose.runtime.remember { app.ocmobile.ui.components.OrbBitmaps() }
+                almost.ears.InkOrb(m, { 0.6f }, Modifier.padding(top = 30.dp, end = 12.dp).size(90.dp), dark, true, grid = 60, image = pics::image)
+            }
+        }
+    }
+    @Test fun voiceDark() = show("voice-dark") { Spoken(true) }
+    @Test fun voiceLight() = show("voice-light", "light") { Spoken(false) }
+    @Test fun voiceOffer() = show("voice-offer") { app.ocmobile.ui.components.VoiceOffer({}, {}) }
+    @Test fun dictionary() = show("dictionary") { app.ocmobile.ui.screens.DictionaryDialog {} }
+    @Test fun whatsNew() = show("whats-new") { Box(Modifier.padding(16.dp)) { app.ocmobile.ui.components.OctopusDemo() } }
+    @Test fun whatsNewLight() = show("whats-new-light", "light") { Box(Modifier.padding(16.dp)) { app.ocmobile.ui.components.OctopusDemo() } }
 }
