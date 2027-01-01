@@ -550,8 +550,10 @@ private fun SharePhoneSheet(onDismiss: () -> Unit) {
 private fun TailscaleSheet(onDismiss: () -> Unit) {
     val c = Oc.c
     val ts by Tailscale.state.collectAsState()
-    var key by remember { mutableStateOf(Graph.prefs.tailscaleKey) }
-    val saved = Graph.prefs.tailscaleKey.isNotBlank()
+    val prefs = Graph.prefs
+    var key by remember { mutableStateOf(prefs.tailscaleKey) }
+    val saved = prefs.tailscaleKey.isNotBlank()
+    var enabled by remember { mutableStateOf(prefs.tailscaleEnabled) }
     OcSheet(onDismiss, "Tailscale", skipHalf = false) {
         Column(
             Modifier.imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
@@ -560,14 +562,25 @@ private fun TailscaleSheet(onDismiss: () -> Unit) {
             Txt("Optional. With a Tailscale key this phone joins your tailnet while Share this phone is on, so paired phones reach it from anywhere. Without a key sharing stays on the local network.", size = 16.sp, color = c.textDim, lineHeight = 22.sp)
             OcTextField(key, { key = it }, placeholder = "tskey-auth-… or tskey-api-…", password = true, mono = true)
             Txt("An auth key (tskey-auth-…) connects directly. An API access token (tskey-api-…) creates a one-use auth key only when the node needs to log in.", size = 14.sp, color = c.textDim, lineHeight = 20.sp)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    Txt("Use Tailscale", size = 16.sp)
+                    Txt("Turn off to keep this phone only on the local network. The key stays saved.", size = 14.sp, color = c.textDim, lineHeight = 20.sp)
+                }
+                OcSwitch(enabled) {
+                    enabled = it
+                    Tailscale.setEnabled(it)
+                }
+            }
             if (saved) {
                 val line = when {
+                    !enabled -> "Off · Tailscale won't connect"
                     ts.online -> "Connected · " + ts.host.ifBlank { ts.ip }
                     ts.starting -> ts.message.ifBlank { "Connecting…" }
                     ts.message.isNotBlank() -> ts.message
                     else -> "Saved · connects while Share this phone is on"
                 }
-                Txt(line, size = 15.sp, color = if (ts.message.isNotBlank() && !ts.online && !ts.starting) c.danger else c.textDim)
+                Txt(line, size = 15.sp, color = if (ts.message.isNotBlank() && !ts.online && !ts.starting && enabled) c.danger else c.textDim)
             }
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

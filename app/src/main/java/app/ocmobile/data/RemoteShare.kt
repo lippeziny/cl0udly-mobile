@@ -208,7 +208,10 @@ object RemoteShare {
     private fun acceptLoop(ss: ServerSocket) {
         while (running && !ss.isClosed) {
             try {
-                ss.accept().use { serve(it) }
+                val sock = ss.accept()
+                thread(name = "ocmobile-remote") {
+                    try { sock.use { serve(it) } } catch (_: Exception) { }
+                }
             } catch (_: Exception) {
                 if (!running || ss.isClosed) break
             }

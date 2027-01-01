@@ -21,15 +21,35 @@ object LaneRouter {
     fun enabled(): Boolean =
         Graph.prefs.egressPerChat && Graph.prefs.egressPreset == "warp" && !Graph.devices.isRemote
 
-    /** Stored lane of a session, 0 when unknown or off (never assigns). */
+    /** The chat a helper session belongs to, if any: a child runs wherever its parent runs. */
+    private fun parentOf(sessionId: String): String? =
+        runCatching { Graph.chats.session(sessionId)?.parentID }.getOrNull()?.takeIf { it.isNotBlank() && it != sessionId }
+
+    /** Stored lane of a session, 0 when unknown or off (never assigns). A helper inherits its parent chat's lane. */
     fun laneOf(sessionId: String): Int {
         if (!enabled() || sessionId.isBlank() || Egress.isProbe(sessionId)) return 0
-        return synchronized(lock) { load()[sessionId] ?: 0 }.coerceIn(0, Egress.CHAT_LANES)
+        var cur = sessionId
+        val seen = HashSet<String>()
+        repeat(8) {
+            if (!seen.add(cur)) return 0
+            val lane = synchronized(lock) { load()[cur] ?: 0 }.coerceIn(0, Egress.CHAT_LANES)
+            if (lane > 0) return lane
+            cur = parentOf(cur) ?: return 0
+        }
+        return 0
     }
 
-    /** Lane of the session, assigning the least used one (among every chat mapped so far) when it has none yet. */
+    /**
+     * Lane of the session, assigning the least used one (among every chat mapped so far) when it has none yet.
+     * A helper (child session) never gets a lane of its own: it follows the parent chat, main route included.
+     */
     fun assign(sessionId: String): Int {
         if (!enabled() || sessionId.isBlank() || Egress.isProbe(sessionId)) return 0
+        synchronized(lock) {
+            val m = load()
+            m[sessionId]?.let { return it.coerceIn(0, Egress.CHAT_LANES) }
+        }
+        parentOf(sessionId)?.let { return laneOf(it) }
         synchronized(lock) {
             val m = load()
             m[sessionId]?.let { return it.coerceIn(0, Egress.CHAT_LANES) }

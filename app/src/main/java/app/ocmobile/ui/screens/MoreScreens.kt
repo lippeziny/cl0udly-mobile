@@ -205,6 +205,7 @@ fun ServerScreen(nav: Nav) {
                     },
                 )
                 SettingsRow("Continue cut-off tasks", subtitle = "When the server comes back, a task it stopped in the middle goes on by itself", icon = Ic.Refresh, trailing = { OcSwitch(prefs.autoResume) { prefs.autoResume = it } })
+                SettingsRow("Switch model automatically", subtitle = "When a free model hits a limit or doesn't answer, move the task to another free model", icon = Ic.Layers, trailing = { OcSwitch(prefs.autoSwitchModel) { prefs.autoSwitchModel = it } })
                 SettingsRow("Compatibility mode", subtitle = "PROOT_NO_SECCOMP: try it if crashes happen on your phone", icon = Ic.Shield, trailing = { OcSwitch(prefs.noSeccomp) { prefs.noSeccomp = it } })
                 // Android 12+ kills "extra" child processes of apps (phantom process killer), and proot has many
                 SettingsRow("Server keeps stopping?", subtitle = "Developer options → turn on “Disable child process restrictions”", icon = Ic.Info, onClick = {

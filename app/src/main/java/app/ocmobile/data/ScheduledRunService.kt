@@ -31,7 +31,7 @@ class ScheduledRunService : Service() {
         private const val EXTRA_ID = "id"
         private const val EXTRA_AT = "at"
 
-        /** Starts the service for task [id]. [at] is the planned time of the alarm (0 for a catch-up or a manual run). */
+        /** Starts the service for task [id]. [at] is the planned time of the alarm (0 for a manual run, -1 if unknown). */
         fun start(ctx: Context, id: String, at: Long = 0L) {
             val i = Intent(ctx, ScheduledRunService::class.java).putExtra(EXTRA_ID, id).putExtra(EXTRA_AT, at)
             runCatching { ContextCompat.startForegroundService(ctx, i) }

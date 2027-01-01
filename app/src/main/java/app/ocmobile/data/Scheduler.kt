@@ -10,6 +10,7 @@ import android.os.PowerManager
 import app.ocmobile.Graph
 import app.ocmobile.api.str
 import app.ocmobile.runtime.RuntimeState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -253,7 +254,10 @@ object Scheduler {
         if (!running.add(t.id)) return
         try {
             val cur = tasks.value.firstOrNull { it.id == t.id } ?: return
-            if (at > 0 && (!cur.enabled || cur.lastRun >= at)) return
+            // at < 0: an alarm saved before the planned time was kept; at = 0: a manual run, which may start a
+            // paused task; at > 0: the planned time it was set for, skipped if that run already happened
+            if (at != 0L && !cur.enabled) return
+            if (at > 0 && cur.lastRun >= at) return
             execute(app, cur)
         } finally { running.remove(t.id) }
     }
@@ -288,18 +292,34 @@ object Scheduler {
             val s = Graph.chats.createSession(t.directory)
             val dir = s.directory.takeIf { it.isNotBlank() } ?: t.directory.takeIf { it.isNotBlank() }
             Graph.chats.send(app, s.id, t.prompt, emptyList())
-            // wait for the agent to pick the prompt up, then for it to finish
-            val picked = withTimeoutOrNull(90_000L) { Graph.chats.statuses.first { it[s.id] != null } } != null
+            // wait for the agent to pick the prompt up, then for it to finish. The event stream may miss a fast
+            // reply or the start: wherever it is quiet, the session itself is asked once in a while.
+            suspend fun doneOnServer(): Boolean = runCatching { Graph.api.messages(s.id, dir, 4) }.getOrNull()
+                ?.any { !it.info.isUser && !it.info.isSummary && (it.info.time.completed != null || it.info.error != null) } == true
+            var picked = withTimeoutOrNull(90_000L) {
+                var ok = false
+                while (!ok) {
+                    if (Graph.chats.statuses.value[s.id] != null || doneOnServer()) { ok = true; break }
+                    delay(2_000)
+                }
+                true
+            } == true
             if (!picked && Graph.chats.statuses.value[s.id] == null) {
-                // the event stream may have missed the start: ask the server itself once
                 val type = runCatching { Graph.api.statuses(dir)[s.id]?.str("type") }.getOrNull()
-                if (!type.isNullOrEmpty() && type != "idle") Graph.chats.statuses.update { it + (s.id to type) }
+                if (!type.isNullOrEmpty() && type != "idle") {
+                    Graph.chats.statuses.update { it + (s.id to type) }
+                    picked = true
+                }
             }
-            val busy = Graph.chats.statuses.value[s.id] != null
-            val timedOut = if (busy) withTimeoutOrNull(15 * 60_000L) { Graph.chats.statuses.first { it[s.id] == null } } == null else false
-            if (timedOut) {
-                finish(app, t.id, "Failed: " + I18n.t("still running after 15 minutes"))
-                failed(t, I18n.t("The agent was still working after 15 minutes"))
+            val busy = picked && Graph.chats.statuses.value[s.id] != null
+            val waitDone = if (busy) withTimeoutOrNull(15 * 60_000L) {
+                while (Graph.chats.statuses.value[s.id] != null && !doneOnServer()) delay(3_000)
+                true
+            } == true else true
+            if (!waitDone) {
+                val why = I18n.t("still running after 15 minutes")
+                finish(app, t.id, "Failed: " + why)
+                failed(t, why)
                 return
             }
             val reply = runCatching { Graph.api.messages(s.id, dir, 20) }.getOrNull()?.lastOrNull { !it.info.isUser && !it.info.isSummary }
@@ -311,7 +331,7 @@ object Scheduler {
                 }
                 reply == null -> {
                     val stall = Graph.chats.stalled.value[s.id]
-                    val why = stall?.error?.takeIf { it.isNotBlank() } ?: I18n.t("The agent didn't answer")
+                    val why = stall?.error?.takeIf { it.isNotBlank() } ?: I18n.t("The reply didn't start")
                     finish(app, t.id, "Failed: " + why.take(200))
                     failed(t, why.take(300))
                 }
@@ -331,7 +351,7 @@ object Scheduler {
             val id = intent.getStringExtra("id")
             // a task alarm: our own PendingIntent carries the id and no action
             if (id != null && intent.action == null) {
-                ScheduledRunService.start(app, id, intent.getLongExtra("at", 0L))
+                ScheduledRunService.start(app, id, intent.getLongExtra("at", -1L))
                 return
             }
             // the system: alarms are lost on reboot, and a clock or time zone change moves when they should ring

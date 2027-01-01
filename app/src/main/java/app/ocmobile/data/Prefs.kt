@@ -225,6 +225,7 @@ class Prefs(ctx: Context) {
     var brainPrune by str("brain_prune", "8000")       // tool output cut to head and tail above this many characters; 0 keeps it
     var updateAuto by bool("update_auto", true)          // check GitHub releases on launch
     var autoResume by bool("auto_resume", true)           // a task cut off by a stopped server continues by itself
+    var autoSwitchModel by bool("auto_switch_model", false) // hop to another free model when the current one hits a limit / won't answer
     var phoneTools by bool("phone_tools", true)          // "phone" MCP: the agent can act on this phone
     var phoneFree by bool("phone_free", false)           // it acts without asking each time
     var phoneFreeAll by bool("phone_free_all", false)    // also deletes, installs and gives permissions without asking
