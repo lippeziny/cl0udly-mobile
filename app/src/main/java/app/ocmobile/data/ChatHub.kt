@@ -1442,6 +1442,7 @@ class ChatHub(private val api: OpenCodeApi, private val events: EventHub, privat
      * and resend the last message. With none, the retry card stays and offers the free options.
      */
     private fun fallToFree(id: String, capped: String, name: String) {
+        if (!prefs.autoSwitchModel) return
         if (switching.get() > 0) return
         switching.incrementAndGet()
         Graph.scope.launch {
