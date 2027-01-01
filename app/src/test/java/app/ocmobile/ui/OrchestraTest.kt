@@ -63,6 +63,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
+private val REAL_TIME = setOf("voice-dark", "voice-light", "whats-new", "whats-new-light")
+
 /** The orchestra: its rules, its score, and its screens as pictures (app/build/shots). */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -93,7 +95,8 @@ class OrchestraTest {
         wire(mode); before()
         compose.mainClock.autoAdvance = false
         compose.setContent { OcTheme { Box(Modifier.fillMaxSize().background(Oc.c.bg)) { content() } } }
-        compose.mainClock.advanceTimeBy(1_500)
+        // in steps: the spoken words go by the real clock, and a window opens only after the first frame
+        repeat(30) { compose.mainClock.advanceTimeBy(50); if (name in REAL_TIME) Thread.sleep(25) }
         val dir = File("build/shots").apply { mkdirs() }
         val root = compose.onAllNodes(isRoot()).let { all -> all[all.fetchSemanticsNodes().lastIndex] }
         File(dir, "$name.png").outputStream().use { root.captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -184,8 +187,11 @@ class OrchestraTest {
     }
     @Test fun voiceDark() = show("voice-dark") { Spoken(true) }
     @Test fun voiceLight() = show("voice-light", "light") { Spoken(false) }
-    @Test fun voiceOffer() = show("voice-offer") { app.ocmobile.ui.components.VoiceOffer({}, {}) }
-    @Test fun dictionary() = show("dictionary") { app.ocmobile.ui.screens.DictionaryDialog {} }
+    @Test fun dictationBar() = show("dictation-bar") {
+        val d = androidx.compose.runtime.remember { app.ocmobile.ui.components.Dictation(Graph.app) }
+        d.levels.indices.forEach { d.levels[it] = ((it * 37) % 90) / 100f }
+        androidx.compose.foundation.layout.Column(Modifier.padding(top = 80.dp)) { app.ocmobile.ui.components.DictationBar(d, {}, {}, {}) }
+    }
     @Test fun whatsNew() = show("whats-new") { Box(Modifier.padding(16.dp)) { app.ocmobile.ui.components.OctopusDemo() } }
     @Test fun whatsNewLight() = show("whats-new-light", "light") { Box(Modifier.padding(16.dp)) { app.ocmobile.ui.components.OctopusDemo() } }
 }
