@@ -122,6 +122,7 @@ class QueueFlowTest {
         fun free(vararg ids: String) = ids.associateWith { app.ocmobile.api.ModelInfo(id = it, name = it) }
         Graph.catalog.providers.value = listOf(app.ocmobile.api.ProviderInfo("opencode", models = free("a-free", "b-free", "c-free")))
         Graph.prefs.providerId = "opencode"; Graph.prefs.modelId = "a-free"
+        Graph.prefs.autoSwitchModel = true // this test covers the automatic model hop, off by default
         startTask()
         emit("session.status", ""","status":{"type":"retry","attempt":1,"message":"Free usage exceeded"}""")
         assertTrue("$models", until(15_000) { models.size == 2 })
