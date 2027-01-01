@@ -17,6 +17,7 @@ import app.ocmobile.data.Catalog
 import app.ocmobile.data.LiveNotify
 import app.ocmobile.data.PhoneBridge
 import app.ocmobile.data.PairedPhones
+import app.ocmobile.data.MemorySync
 import app.ocmobile.data.RemoteShare
 import app.ocmobile.data.RemoteTasks
 import app.ocmobile.data.RemoteChats
@@ -113,6 +114,7 @@ object Graph {
         Sync.start(a)
         Scheduler.load(a)
         PairedPhones.load()
+        MemorySync.start(a)
         RemoteTasks.load()
         RemoteChats.ensureStarted()
         LogDoctor.start()

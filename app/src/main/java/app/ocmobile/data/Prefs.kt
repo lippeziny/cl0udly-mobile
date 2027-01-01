@@ -428,9 +428,14 @@ class Prefs(ctx: Context) {
     var remoteShareOn by bool("remote_share_on", false)
     var remoteShareToken by str("remote_share_token", "")
     var tailscaleKey by str("tailscale_key", "")
+    /** Use Tailscale while sharing: off keeps sharing on the local network only and stops tailscaled. */
+    var tailscaleEnabled by bool("tailscale_enabled", true)
     var remotePeersJson by str("remote_peers", "[]")
     var remoteTasksJson by str("remote_tasks", "[]")
-
+    /** Keep memory files in sync with paired phones automatically. */
+    var memorySyncAuto by bool("memory_sync_auto", true)
+    /** Per-peer last synced memory content hashes: {"<peerId>":{"<file>":"<hash>"}} */
+    var memorySyncLedger by str("memory_sync_ledger", "")
     /** This phone's codename among paired phones (empty: use the phone name). */
     var deviceCodename by str("device_codename", "")
     /** Report crashes and WARP failures to GitHub automatically, with a model-written cause and fix. */

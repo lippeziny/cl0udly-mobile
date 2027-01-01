@@ -32,6 +32,8 @@ object Tailscale {
         val ip: String = "",
         val host: String = "",
         val message: String = "",
+        /** The user's Tailscale switch (Graph.prefs.tailscaleEnabled). */
+        val userEnabled: Boolean = true,
     )
 
     private const val TAG = "cl0udly-tailscale" // i18n-ignore
@@ -54,6 +56,15 @@ object Tailscale {
 
     fun hasKey(): Boolean = Graph.prefs.tailscaleKey.isNotBlank()
 
+    /** Whether Tailscale is allowed to run while sharing (the user's switch). */
+    fun isEnabled(): Boolean = Graph.prefs.tailscaleEnabled
+
+    /** Turn Tailscale on or off without touching the saved key; applies right away. */
+    fun setEnabled(on: Boolean) {
+        Graph.prefs.tailscaleEnabled = on
+        reconcile()
+    }
+
     fun setKey(raw: String) {
         Graph.prefs.tailscaleKey = raw.trim()
         reconcile()
@@ -70,24 +81,44 @@ object Tailscale {
     }
 
     private fun applyNow() {
+        var refreshShare = false
         synchronized(lock) {
             val key = Graph.prefs.tailscaleKey.trim()
-            val want = key.isNotBlank() && Graph.prefs.remoteShareOn && Graph.runtime.state.value is RuntimeState.Running
+            val userEnabled = Graph.prefs.tailscaleEnabled
+            val hadKey = key.isNotBlank()
+            val want = hadKey && userEnabled &&
+                Graph.prefs.remoteShareOn && Graph.runtime.state.value is RuntimeState.Running
             if (!want) {
+                val wasOnline = _state.value.online || _state.value.ip.isNotBlank()
                 stopLocked()
                 Graph.paths.host(STATUS).delete()
-                _state.value = State(enabled = key.isNotBlank())
-                return
+                _state.value = State(
+                    enabled = hadKey,
+                    userEnabled = userEnabled,
+                    message = when {
+                        !hadKey -> ""
+                        !userEnabled -> "Off"
+                        else -> ""
+                    },
+                )
+                refreshShare = wasOnline
+            } else if (proc?.isAlive == true && runningKey == key) {
+                _state.value = _state.value.copy(enabled = true, wanted = true, userEnabled = userEnabled)
+            } else {
+                val wasOnline = _state.value.online || _state.value.ip.isNotBlank()
+                stopLocked()
+                runningKey = key
+                _state.value = State(
+                    enabled = true, wanted = true, starting = true,
+                    message = "Starting Tailscale…", userEnabled = userEnabled,
+                )
+                startLocked(key)
+                refreshShare = wasOnline
             }
-            if (proc?.isAlive == true && runningKey == key) {
-                _state.value = _state.value.copy(enabled = true, wanted = true)
-                return
-            }
-            stopLocked()
-            runningKey = key
-            _state.value = State(enabled = true, wanted = true, starting = true, message = "Starting Tailscale…")
-            startLocked(key)
         }
+        // Called outside the lock: refresh() only rebuilds the URL list from Tailscale.shareUrl()
+        // (which reads the state flow without locking) and never calls reconcile(), so no loop.
+        if (refreshShare) RemoteShare.refresh()
     }
 
     private fun startLocked(key: String) {

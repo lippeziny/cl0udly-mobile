@@ -24,6 +24,8 @@ import java.net.URLDecoder
 object RemoteSync {
     private const val MAX_FILE = 256 * 1024
     private const val MAX_TOTAL = 2 * 1024 * 1024
+    private const val MAX_SYNC_FILE = 512 * 1024
+    private const val MAX_SYNC_TOTAL = 4 * 1024 * 1024
     private const val MAX_UPLOAD_EACH = 10 * 1024 * 1024
     private const val MAX_UPLOAD_TOTAL = 15 * 1024 * 1024
     private val ID_RE = Regex("[A-Za-z0-9_-]{1,80}")
@@ -48,8 +50,8 @@ object RemoteSync {
         }
         if (path == "/clx/sync/memory") {
             return when (method) {
-                "GET" -> 200 to JSONObject().put("device", deviceJson()).put("files", memoryFiles())
-                "POST" -> writeMemory(body)
+                "GET" -> 200 to memoryManifest()
+                "POST" -> applyMemory(body)
                 else -> null
             }
         }
@@ -476,6 +478,146 @@ object RemoteSync {
 
         walk(root, "", 1)
         return out
+    }
+
+    /**
+     * Manifest for automatic memory sync: anything that syncs may change.
+     * `files` stays name -> text for older phones; `manifest` adds hash and mtime per file.
+     */
+    private fun memoryManifest(): JSONObject {
+        val root = Graph.paths.host("/root/memory")
+        val manifest = JSONObject()
+        val rootCanon = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
+        var total = 0
+
+        fun walk(dir: File, prefix: String, depth: Int) {
+            if (depth > 3 || total >= MAX_SYNC_TOTAL) return
+            val entries = runCatching { dir.listFiles() }.getOrNull()?.sortedBy { it.name } ?: return
+            for (f in entries) {
+                if (total >= MAX_SYNC_TOTAL) return
+                val name = f.name
+                if (name.startsWith(".")) continue
+                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                if (f.isDirectory) {
+                    if (depth < 3) walk(f, rel, depth + 1)
+                    continue
+                }
+                if (!f.isFile) continue
+                val safe = memorySyncSafeRel(rel) ?: continue
+                if (safe != rel || memoryIsTransient(name)) continue
+                val len = f.length()
+                if (len > MAX_SYNC_FILE || total + len > MAX_SYNC_TOTAL) continue
+                val canon = runCatching { f.canonicalPath }.getOrDefault("")
+                if (!canon.startsWith(rootCanon + File.separator)) continue
+                val bytes = runCatching { f.readBytes() }.getOrNull() ?: continue
+                if (bytes.size > MAX_SYNC_FILE || total + bytes.size > MAX_SYNC_TOTAL) continue
+                if (bytes.any { it == 0.toByte() }) continue
+                total += bytes.size
+                manifest.put(safe, JSONObject().apply {
+                    put("text", String(bytes, Charsets.UTF_8))
+                    put("hash", memorySha1Hex(bytes))
+                    put("mtime", f.lastModified())
+                    put("size", bytes.size)
+                })
+            }
+        }
+
+        if (root.isDirectory) walk(root, "", 1)
+        return JSONObject().apply {
+            put("device", deviceJson())
+            put("time", System.currentTimeMillis())
+            put("files", memoryFiles())
+            put("manifest", manifest)
+        }
+    }
+
+    /**
+     * POST /clx/sync/memory.
+     * Old shape {"files":{"name":"text"}} overwrites as before. Sync clients send either
+     * {"ops":[{"path":"a.md","text":"...","hash":"<sha1>","base":"<hash or empty for a new file>","mtime":ms},
+     *          {"path":"b.md","delete":true,"base":"<hash>"}]}
+     * or {"files":{"a.md":{"text":"...","base":"...","hash":"..."}}}.
+     * `base` is the hash the sender believes the file has here now; if it differs the op is reported under
+     * `conflicts` (path -> current hash, "" when missing) and not applied, so the sender can merge next round.
+     */
+    private fun applyMemory(body: ByteArray): Pair<Int, JSONObject> {
+        val o = parseBody(body) ?: return badRequest("invalid json")
+        val ops = JSONArray()
+        o.optJSONArray("ops")?.let { arr -> for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { ops.put(it) } }
+        val filesObj = o.optJSONObject("files")
+        var legacyStrings = false
+        if (filesObj != null) {
+            var anyObject = false
+            val keys = filesObj.keys()
+            while (keys.hasNext()) {
+                val rel = keys.next()
+                when (val v = filesObj.opt(rel)) {
+                    is JSONObject -> {
+                        anyObject = true
+                        ops.put(JSONObject(v.toString()).apply { if (optString("path").isBlank()) put("path", rel) })
+                    }
+                    is String -> { legacyStrings = true; ops.put(JSONObject().put("path", rel).put("text", v)) }
+                }
+            }
+            if (legacyStrings && !anyObject && ops.length() > 0 && o.optJSONArray("ops") == null) {
+                // exactly the old call: overwrite everything sent, nothing checked
+                return writeMemory(body)
+            }
+        }
+        val root = Graph.paths.host("/root/memory")
+        if (!root.exists()) runCatching { root.mkdirs() }
+        val rootCanon = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
+        val applied = JSONArray()
+        val conflicts = JSONObject()
+        val skipped = JSONArray()
+
+        for (i in 0 until ops.length()) {
+            val op = ops.optJSONObject(i) ?: continue
+            val rel = op.optString("path").ifBlank { op.optString("name") }
+            val safe = memorySyncSafeRel(rel)
+            if (safe == null) { skipped.put(rel); continue }
+            val target = File(root, safe)
+            val canon = runCatching { target.canonicalPath }.getOrNull()
+            if (canon == null || !canon.startsWith(rootCanon + File.separator)) { skipped.put(safe); continue }
+            val exists = target.isFile
+            val curHash = if (exists) runCatching { memorySha1Hex(target.readBytes()) }.getOrDefault("") else ""
+            val hasBase = op.has("base") || op.has("baseHash")
+            val base = if (op.has("base")) op.optString("base") else op.optString("baseHash")
+            if (hasBase && base != curHash) {
+                conflicts.put(safe, curHash)
+                continue
+            }
+            if (op.optBoolean("delete", false)) {
+                val ok = if (!exists) true else runCatching { target.delete() }.getOrDefault(false)
+                if (ok) applied.put(safe) else conflicts.put(safe, curHash)
+                continue
+            }
+            if (!op.has("text")) { skipped.put(safe); continue }
+            val text = op.optString("text")
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            if (bytes.size > MAX_SYNC_FILE) { skipped.put(safe); continue }
+            val want = if (op.has("hash")) op.optString("hash") else ""
+            if (want.isNotEmpty() && want != memorySha1Hex(bytes)) { skipped.put(safe); continue }
+            val ok = runCatching {
+                val parent = target.parentFile
+                if (parent != null && !parent.exists()) parent.mkdirs()
+                // write beside it and rename, so a reader never sees half a file
+                val tmp = File(target.parentFile, "." + target.name + ".sync.tmp")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(target)) { target.writeBytes(bytes); tmp.delete() }
+            }.isSuccess
+            if (!ok) { conflicts.put(safe, curHash); continue }
+            val mtime = op.optLong("mtime", 0L)
+            if (mtime > 0L) runCatching { target.setLastModified(minOf(mtime, System.currentTimeMillis() + 60_000L)) }
+            applied.put(safe)
+        }
+        return 200 to JSONObject().apply {
+            put("ok", true)
+            put("time", System.currentTimeMillis())
+            put("applied", applied)
+            put("conflicts", conflicts)
+            put("skipped", skipped)
+        }
     }
 
     private fun sanitizeRel(rel: String): String? {

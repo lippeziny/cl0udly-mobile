@@ -39,9 +39,9 @@ import app.ocmobile.ui.theme.rememberMotionEnabled
 /**
  * Use of the free-model limit on the exit IP that belongs to the open chat: the chat's own lane when
  * per-chat IPs are on, the main route otherwise. It follows the tokens of the free replies that went
- * through that IP, against what recent IPs of the same route held before the limit (EgressLimit), so an
- * idle IP holds still. Its percent can pass 100 % (for example 110 %) when the IP outlives the forecast;
- * when the limit hits, the IP rotates and the new one starts again at 0 %. Tap opens the New IP screen.
+ * through that IP, against what the last IP of the same route held before the limit (EgressLimit), so an
+ * idle IP holds still. Its percent is capped at 100 %; when the limit hits, the IP rotates and the new one
+ * starts again at 0 %. Tap opens the New IP screen.
  */
 @Composable
 fun EgressRing(nav: Nav, bare: Boolean = false, sessionId: String? = null) {
@@ -57,9 +57,9 @@ fun EgressRing(nav: Nav, bare: Boolean = false, sessionId: String? = null) {
     val onMain = key == EgressLimit.MAIN
     val busy = onMain && (eg.phase == "rotating" || eg.phase == "starting" || eg.phase == "verifying")
     val errored = onMain && eg.phase == "error"
-    val ratio = if (busy || errored) 0f else limit.ratio()
+    val ratio = if (busy || errored) 0f else limit.ratio().coerceIn(0f, 1f)
     val prog = ratio.coerceIn(0f, 1f)
-    val pct = limit.percent()
+    val pct = limit.percent().coerceIn(0, 100)
     val col = when {
         limited -> if (busy) c.warn else c.danger
         errored || busy -> c.textDim
