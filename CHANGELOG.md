@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.0.26-beta.4](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.26-beta.3...v0.0.26-beta.4) (2027-01-01)
+
+
+### Features
+
+* multi-address paired phones with automatic failover + remote status ui + fix icon ([b2f9f20](https://github.com/lippeziny/cl0udly-mobile/commit/b2f9f206b1028b1e4a7179264122e7d1c12f3e56))
+
+
+### Bug Fixes
+
+* gate copilot model fallback on auto-switch preference; remote task http failover ([6ab7e7f](https://github.com/lippeziny/cl0udly-mobile/commit/6ab7e7fa1f16ee5fb2acd9b4eb836ac146607d93))
+* memory sync status pair precedence ([db09f89](https://github.com/lippeziny/cl0udly-mobile/commit/db09f89ca072ae9684029585ecf3bb8794bee35b))
+
 ## [0.0.26-beta.3](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.26-beta.2...v0.0.26-beta.3) (2026-12-30)
 
 
