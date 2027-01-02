@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.26-beta.6](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.26-beta.5...v0.0.26-beta.6) (2027-01-02)
+
+
+### Bug Fixes
+
+* do not delete the first egress command in the runner ([ed46dd9](https://github.com/lippeziny/cl0udly-mobile/commit/ed46dd9d871eff95670b34b7f9ea367b5dcc4cc5))
+
 ## [0.0.26-beta.5](https://github.com/lippeziny/cl0udly-mobile/compare/v0.0.26-beta.4...v0.0.26-beta.5) (2027-01-02)
 
 
