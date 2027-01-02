@@ -1001,6 +1001,9 @@ object Egress {
 
     private fun ensureHolder(): Boolean = synchronized(holderLock) {
         if (holder?.isAlive == true) return@synchronized true
+        // Drop commands left by a previous holder before this one starts (never inside the runner
+        // script: a command queued right after spawn raced that cleanup and was lost on first boot).
+        runCatching { Graph.paths.host(CMD_DIR).listFiles()?.forEach { it.delete() } }
         val log = File(Graph.paths.tmp, "egress-runner.log")
         log.parentFile?.mkdirs()
         val p = runCatching {
