@@ -2596,3 +2596,18 @@ With Shizuku on, let it run commands and use the screen without a question each 
 Four new mini games	Quatro novos minijogos
 Rain catch, Cloud snake, Flying cloud and Four in a row, in Mini game	Pegue a chuva, Cobrinha da nuvem, Nuvem voadora e quatro em linha, em Minijogos
 A message sent again no longer shows twice, a silent free model is swapped after 45 seconds, and long text no longer pushes the buttons out of a window	Uma mensagem reenviada não aparece mais duas vezes, um modelo gratuito que não responde é trocado após 45 segundos, e textos longos não empurram mais os botões para fora da janela
+Switching the IP — the agent didn't answer	Trocando o IP — o agente não respondeu
+The server is coming back — the agent didn't answer	O servidor está voltando — o agente não respondeu
+The new IP didn't come up	O novo IP não subiu
+The IP changed — the reply didn't go through	O IP mudou — a resposta não chegou
+The message is kept. It is sent again as soon as the new exit answers; the server stays up.	A mensagem foi guardada. Ela é reenviada assim que a nova saída responder; o servidor continua de pé.
+The OpenCode server is restarting and the exit route did not answer. The message is kept.	O servidor OpenCode está reiniciando e a rota de saída não respondeu. A mensagem foi guardada.
+The exit route stopped before a new IP answered. 	A rota de saída parou antes de um novo IP responder. 
+Try again to bring it back.	Tente de novo para trazê-la de volta.
+The OpenCode server is restarting. The message is kept; it goes out when the server is back.	O servidor OpenCode está reiniciando. A mensagem foi guardada; ela sai quando o servidor voltar.
+The reply went out while the IP was changing and did not come back. Try again to send it on the new exit.	A resposta saiu enquanto o IP mudava e não voltou. Tente de novo para enviá-la pela nova saída.
+Waiting for the new exit…	Aguardando a nova saída…
+Waiting for the server…	Aguardando o servidor…
+Send when ready	Enviar quando estiver pronto
+Get a new IP and send	Pegar um novo IP e enviar
+reporting…	relatando…

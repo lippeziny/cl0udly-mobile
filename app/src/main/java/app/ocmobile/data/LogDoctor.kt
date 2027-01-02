@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -64,17 +65,41 @@ object LogDoctor {
     private val warpRe = Regex("(?i)warp|egress|route|proxy|tor|cloudflare|tunnel|handshake|timed out")
     private val warpFailRe = Regex("(?i)(warp|egress|proxy|tor|cloudflare|tunnel|handshake)[^\\n]{0,120}(fail|error|timed out|timeout|refused|unreachable|429|503|502)")
 
+    /** At most one automatic report per window, even when the failure fingerprint keeps changing. */
+    private const val AUTO_COOLDOWN_MS = 6 * 60 * 60 * 1000L
+
     /** Starts the background loop once: a check 15 s after launch, then every 60 s. */
     fun start() {
         if (!started.compareAndSet(false, true)) return
         scope.launch {
             delay(15_000)
+            runCatching { sweepOldReports() }
             runCatching { autoCheck() }
             while (true) {
                 delay(60_000)
+                runCatching { sweepOldReports() }
                 runCatching { autoCheck() }
             }
         }
+    }
+
+    /**
+     * Old builds opened a visible "Log report" chat for every automatic check, one per minute while the
+     * route was down. Hide them at once and delete them in the background so they leave the chat list.
+     */
+    suspend fun sweepOldReports() {
+        if (Graph.devices.isRemote || !BugReport.chatAvailable) return
+        if (Graph.runtime.state.value !is RuntimeState.Running) return
+        val api = OpenCodeApi(Graph.prefs, "http://127.0.0.1:${Graph.prefs.serverPort}", Graph.prefs.serverPassword)
+        val old = runCatching { api.listSessions(directory = BugReport.CHAT_DIR, limit = 1000, roots = true) }
+            .getOrDefault(emptyList())
+            .filter { it.title == "Log report" } // i18n-ignore
+        if (old.isEmpty()) return
+        for (s in old) HiddenSessions.add(s.id)
+        runCatching { Graph.chats.refreshSessions() }
+        // A bounded batch per tick keeps a slow or half-up server from blocking the background loop.
+        for (s in old.take(200)) runCatching { withTimeoutOrNull(3000) { api.deleteSession(s.id, BugReport.CHAT_DIR) } }
+        runCatching { Graph.chats.refreshSessions() }
     }
 
     /** Full cleaned markdown report/context. */
@@ -111,9 +136,9 @@ object LogDoctor {
     private fun fingerprint(): String {
         val eg = Egress.state.value
         val crashLine = BugReport.lastCrashLines()?.firstOrNull().orEmpty()
-        val firstWarp = runCatching { Graph.runtime.log.value }.getOrDefault(emptyList())
-            .map { it.trim() }.firstOrNull { warpRe.containsMatchIn(it) }.orEmpty()
-        val raw = "$crashLine|${eg.preset}/${eg.phase}/${eg.warp}/${eg.message}|$firstWarp"
+        // Only stable facts: the volatile display message (and the ever-growing log) used to change the
+        // fingerprint while the same failure was still going on, which made the check report it again.
+        val raw = "$crashLine|${eg.preset}/${eg.phase}/${eg.warp}|${if (eg.clean == false) "limit" else ""}"
         return MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
@@ -122,6 +147,7 @@ object LogDoctor {
     suspend fun autoCheck() {
         if (!runCatching { Graph.prefs.logAutoIssue }.getOrDefault(false)) return
         if (Graph.runtime.state.value !is RuntimeState.Running) return
+        if (Egress.state.value.busy) return
         if (!failureDetected()) return
         if (!autoGate.compareAndSet(false, true)) return
         try {
@@ -132,12 +158,21 @@ object LogDoctor {
                 if (_auto.value != line) _auto.value = line
                 return
             }
-            _auto.value = "analyzing…"
+            val now = System.currentTimeMillis()
+            val last = Graph.prefs.logLastAutoAt
+            if (last > 0 && now - last < AUTO_COOLDOWN_MS) return
+            // Mark the attempt before sending: a failed issue (rate limit, network down because the exit
+            // is exactly what failed) must not send the same report every minute.
+            Graph.prefs.logLastFingerprint = fp
+            Graph.prefs.logLastAutoAt = now
+            _auto.value = "reporting…"
             val what = "Crash or WARP failure seen automatically"
             val ev = evidence()
-            val a = analyzeEvidence(what, ev)
-            val url = submit(a.first, issueBody(what, a.first, a.second, a.third, ev))
-            Graph.prefs.logLastFingerprint = fp
+            // No model call here: this check runs exactly when the server or the route is failing, and
+            // asking a model through that route opened a visible "Log report" chat per minute forever.
+            val title = fallbackTitle().take(120)
+            val cause = fallbackCause()
+            val url = submit(title, issueBody(what, title, cause, "", ev))
             Graph.prefs.logLastIssueUrl = url
             _auto.value = "Reported automatically: $url"
         } catch (e: Exception) {
@@ -203,36 +238,46 @@ object LogDoctor {
     private suspend fun askModel(provider: String, model: String, prompt: String): String {
         if (Graph.runtime.state.value !is RuntimeState.Running) return ""
         if (Graph.devices.isRemote || !BugReport.chatAvailable) return ""
+        // The route is exactly what failed: asking through it would only hang until the deadline.
+        val eg = Egress.state.value
+        if (eg.preset != "off" && (eg.busy || eg.phase == "error")) return ""
         Graph.paths.host(BugReport.CHAT_DIR).apply { mkdirs() }
         val api = OpenCodeApi(Graph.prefs, "http://127.0.0.1:${Graph.prefs.serverPort}", Graph.prefs.serverPassword)
-        val session = api.createSession(BugReport.CHAT_DIR, title = "Log report")
+        val session = runCatching { api.createSession(BugReport.CHAT_DIR, title = "Log report") }.getOrNull() ?: return ""
         val sid = session.id
-        val parts = buildJsonArray {
-            add(buildJsonObject {
-                put("type", "text")
-                put("text", prompt)
-            })
+        // A temporary session: never let it surface in the chat list, and remove it when the answer is in.
+        HiddenSessions.add(sid)
+        try {
+            val parts = buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "text")
+                    put("text", prompt)
+                })
+            }
+            runCatching { api.promptAsync(sid, BugReport.CHAT_DIR, parts, provider, model, "Jailbreak", Graph.prefs.variant, null) }
+                .getOrElse { return "" }
+            val started = System.currentTimeMillis()
+            val deadline = started + 120_000L
+            var sawBusy = false
+            var text = ""
+            while (System.currentTimeMillis() < deadline) {
+                delay(1500)
+                val st = runCatching { api.statuses(BugReport.CHAT_DIR) }.getOrNull().orEmpty()
+                val busy = st.containsKey(sid)
+                if (busy) sawBusy = true
+                val msgs = runCatching { api.messages(sid, BugReport.CHAT_DIR, limit = 8) }.getOrNull().orEmpty()
+                val last = msgs.lastOrNull { !it.info.isUser }
+                if (last?.info?.error != null) return ""
+                val t = last?.parts?.filter { it.type == "text" }?.joinToString("") { it.text }?.trim().orEmpty()
+                if (t.isNotBlank()) text = t
+                val elapsed = System.currentTimeMillis() - started
+                if (!busy && sawBusy && text.isNotBlank()) break
+                if (!busy && !sawBusy && text.isNotBlank() && elapsed > 15_000) break
+            }
+            return text
+        } finally {
+            runCatching { withTimeoutOrNull(4000) { api.deleteSession(sid, BugReport.CHAT_DIR) } }
         }
-        api.promptAsync(sid, BugReport.CHAT_DIR, parts, provider, model, "Jailbreak", Graph.prefs.variant, null)
-        val started = System.currentTimeMillis()
-        val deadline = started + 120_000L
-        var sawBusy = false
-        var text = ""
-        while (System.currentTimeMillis() < deadline) {
-            delay(1500)
-            val st = runCatching { api.statuses(BugReport.CHAT_DIR) }.getOrNull().orEmpty()
-            val busy = st.containsKey(sid)
-            if (busy) sawBusy = true
-            val msgs = runCatching { api.messages(sid, BugReport.CHAT_DIR, limit = 8) }.getOrNull().orEmpty()
-            val last = msgs.lastOrNull { !it.info.isUser }
-            if (last?.info?.error != null) return ""
-            val t = last?.parts?.filter { it.type == "text" }?.joinToString("") { it.text }?.trim().orEmpty()
-            if (t.isNotBlank()) text = t
-            val elapsed = System.currentTimeMillis() - started
-            if (!busy && sawBusy && text.isNotBlank()) break
-            if (!busy && !sawBusy && text.isNotBlank() && elapsed > 15_000) break
-        }
-        return text
     }
 
     private fun parseAnswer(raw: String): Triple<String, String, String>? {

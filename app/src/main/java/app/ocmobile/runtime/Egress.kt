@@ -136,6 +136,11 @@ object Egress {
     @Volatile private var candidates: List<Pair<String, Int>> = emptyList()
     /** Upstream proxy for the helpers lane only (the idle WARP slot). */
     @Volatile private var helperCandidates: List<Pair<String, Int>> = emptyList()
+    /** Open upstream sockets per front lane (0 = main route, 1 = helpers): closed when the exit changes. */
+    private val tunnels = arrayOf(
+        java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>(),
+        java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>(),
+    )
     private val logLock = Any()
     private val holderLock = Any()
     private var holder: Process? = null
@@ -239,34 +244,41 @@ object Egress {
         withContext(Dispatchers.IO) { ensureLocked(rotate = false) }
     }
 
-    /** Swaps the route for a brand-new exit IP (same preset). True when the front now uses a different exit. */
+    /**
+     * Swaps the route for a brand-new exit IP (same preset). True when the front now uses a different exit.
+     * The server stays up: connections pinned to the old exit are closed instead, so OpenCode's kept-alive
+     * pool opens fresh ones through the new route (no server restart, no lost chat list or runtime state).
+     */
     suspend fun rotate(chat: String = ""): Boolean {
-        // A manual swap stops the server first so OpenCode drops any connection still pinned to the old exit.
-        val manual = chat.isBlank()
-        val rt = Graph.runtime.state.value
-        val wasRunning = manual && (rt is RuntimeState.Running || rt is RuntimeState.Starting)
-        if (wasRunning) { Graph.runtime.stopServer(); delay(1500) }
         val ok = mutex.withLock {
             withContext(Dispatchers.IO) { ensureLocked(rotate = true, chat = chat) }
         }
-        if (wasRunning) Graph.runtime.startServer()
+        if (ok) cutTunnels(0)
         return ok
     }
 
-    /** Saves the preset, brings it up and restarts the server so it picks up the proxy environment. */
+    /**
+     * Saves the preset and brings it up. The server is only restarted when the proxy is switched on or off
+     * (its environment changes); between WARP, proxy list and Tor the front port stays the same, so the
+     * running server follows the new route without going down.
+     */
     suspend fun selectPreset(preset: String) {
+        val before = Graph.prefs.egressPreset
         val rt = Graph.runtime.state.value
         val wasRunning = rt is RuntimeState.Running || rt is RuntimeState.Starting
-        if (wasRunning) { Graph.runtime.stopServer(); delay(2000) }
+        val crossesOff = (before == "off") != (preset == "off")
+        if (wasRunning && crossesOff) { Graph.runtime.stopServer(); delay(2000) }
         Graph.prefs.egressPreset = preset
         if (preset == "off") {
             EgressLimit.reset()
             mutex.withLock { withContext(Dispatchers.IO) { stopAllLocked() } }
+            cutTunnels(0); cutTunnels(1)
             _state.update { State(preset = "off") }
         } else {
             runCatching { ensureReady() }
+            cutTunnels(0)
         }
-        if (wasRunning) Graph.runtime.startServer()
+        if (wasRunning && crossesOff) Graph.runtime.startServer()
     }
 
     /** Sessions the IP probe opens: hidden from the chat list and from the limit handlers. */
@@ -427,6 +439,8 @@ object Egress {
                 message = failMsg.ifBlank { "No working exit IP" },
             )
         }
+        // Do not restore a dead/limited exit as "ready" on the next launch.
+        clearCache()
         helperStopLocked()
         scope.launch { runCatching { addLog("no working exit after ${((System.currentTimeMillis() - startedAt) / 1000)}s") } }
         return false
@@ -459,6 +473,7 @@ object Egress {
         }
         helperCandidates = listOf(hp)
         _state.update { it.copy(helperReady = true, helperIp = t.ip, helperLoc = t.loc, helperBackend = "warp (${hp.second})") }
+        cutTunnels(1)
         val same = if (mainIp.isNotBlank() && t.ip == mainIp) " (same /64 as chat)" else ""
         addLog("helpers lane: ${t.ip} ${t.loc} via ${hp.second}$same".trim())
     }
@@ -470,6 +485,7 @@ object Egress {
         if (had) {
             _state.update { it.copy(helperReady = false, helperIp = "", helperLoc = "", helperBackend = "") }
             if (holderAlive()) runCatching { guestRun("bash $WRAPPER helper-stop", 20_000) }
+            cutTunnels(1)
         }
     }
 
@@ -573,8 +589,13 @@ object Egress {
         if (Graph.devices.isRemote) return null
         if (Graph.runtime.state.value !is RuntimeState.Running) return null
         val dir = "/root/.egress"
-        val provider = Graph.prefs.providerId.ifBlank { "opencode" }
-        val model = Graph.prefs.modelId.ifBlank { "deepseek-v4.1-flash-free" }
+        // Probe with a free model whenever one exists: the check is about the free allowance on this
+        // exit, and running it on a paid model would spend the user's credits or miss the limit answer.
+        val current = "${Graph.prefs.providerId}/${Graph.prefs.modelId}"
+        val free = if (app.ocmobile.data.Team.cost(current) == "free") null
+            else runCatching { app.ocmobile.data.Limits.nextFree(current) }.getOrNull()
+        val provider = free?.first ?: Graph.prefs.providerId.ifBlank { "opencode" }
+        val model = free?.second ?: Graph.prefs.modelId.ifBlank { "deepseek-v4.1-flash-free" }
         return withContext(Dispatchers.IO) {
             runCatching { Graph.paths.host(dir).mkdirs() }
             val api = OpenCodeApi(Graph.prefs)
@@ -720,25 +741,49 @@ object Egress {
     }
 
     private fun connectRoute(lane: Int): Socket? {
-        for ((h, p) in if (lane == 1) helperCandidates else candidates) {
-            val s = Socket()
-            try {
-                s.tcpNoDelay = true
-                s.connect(InetSocketAddress(h, p), 1500)
-                return s
-            } catch (_: Exception) {
-                runCatching { s.close() }
+        // During a swap the engine briefly restarts its own front socket. Keep trying for a moment instead of
+        // dropping the request on the first refused connect, so the agent sees a short wait, not a fetch error.
+        val budget = if (_state.value.busy) 6000L else 2500L
+        val deadline = System.currentTimeMillis() + budget
+        while (true) {
+            val list = if (lane == 1) helperCandidates else candidates
+            for ((h, p) in list) {
+                val s = Socket()
+                try {
+                    s.tcpNoDelay = true
+                    s.connect(InetSocketAddress(h, p), 1500)
+                    return s
+                } catch (_: Exception) {
+                    runCatching { s.close() }
+                }
             }
+            if (System.currentTimeMillis() >= deadline) return null
+            try { Thread.sleep(250) } catch (_: InterruptedException) { return null }
         }
-        return null
     }
 
-    private fun tunnel(client: Socket, up: Socket) {
+    /** A clean HTTP answer when no exit is available, instead of a silently closed socket. */
+    private fun writeBadGateway(client: Socket) {
+        runCatching {
+            val body = "the exit route is changing, try again in a moment\n"
+            val head = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n"
+            client.getOutputStream().write((head + body).toByteArray())
+            client.getOutputStream().flush()
+        }
+    }
+
+    private fun tunnel(client: Socket, up: Socket, lane: Int, routed: Boolean) {
         client.tcpNoDelay = true
         up.tcpNoDelay = true
+        val set = if (routed) tunnels.getOrNull(lane) else null
+        set?.add(up)
         val done = CountDownLatch(2)
-        Thread({ pipe(client, up, done) }, "egress-c2u").apply { isDaemon = true; start() }
-        Thread({ pipe(up, client, done) }, "egress-u2c").apply { isDaemon = true; start() }
+        fun doneOne() {
+            done.countDown()
+            if (done.count == 0L) set?.remove(up)
+        }
+        Thread({ pipe(client, up, done, ::doneOne) }, "egress-c2u").apply { isDaemon = true; start() }
+        Thread({ pipe(up, client, done, ::doneOne) }, "egress-u2c").apply { isDaemon = true; start() }
     }
 
     private fun handleClient(client: Socket, lane: Int) {
@@ -754,7 +799,7 @@ object Egress {
                 upstream = up
                 up.getOutputStream().write(first)
                 up.getOutputStream().flush()
-                tunnel(client, up)
+                tunnel(client, up, lane, routed = true)
                 return
             }
             val head = readRequestHead(input, first) ?: run { runCatching { client.close() }; return }
@@ -793,14 +838,19 @@ object Egress {
                     direct.getOutputStream().write(outHead.toByteArray(Charsets.ISO_8859_1))
                     direct.getOutputStream().flush()
                 }
-                tunnel(client, direct)
+                tunnel(client, direct, lane, routed = false)
                 return
             }
-            val up = connectRoute(lane) ?: run { runCatching { client.close() }; return }
+            val up = connectRoute(lane)
+            if (up == null) {
+                writeBadGateway(client)
+                runCatching { client.close() }
+                return
+            }
             upstream = up
             up.getOutputStream().write(head)
             up.getOutputStream().flush()
-            tunnel(client, up)
+            tunnel(client, up, lane, routed = true)
         } catch (_: Exception) {
             runCatching { client.close() }
             runCatching { upstream?.close() }
@@ -906,7 +956,7 @@ object Egress {
         return sb.toString()
     }
 
-    private fun pipe(from: Socket, to: Socket, done: CountDownLatch) {
+    private fun pipe(from: Socket, to: Socket, done: CountDownLatch, onDone: () -> Unit = {}) {
         try {
             val input = from.getInputStream()
             val out = to.getOutputStream()
@@ -922,7 +972,7 @@ object Egress {
         } catch (_: Exception) {
             runCatching { to.close() }
         } finally {
-            done.countDown()
+            onDone()
             if (done.count == 0L) {
                 runCatching { from.close() }
                 runCatching { to.close() }
@@ -992,22 +1042,62 @@ object Egress {
             if (rcFile.isFile) {
                 val rc = runCatching { rcFile.readText().trim().toInt() }.getOrDefault(-1)
                 val out = runCatching { outFile.readText() }.getOrDefault("")
-                runCatching { rcFile.delete() }
-                runCatching { outFile.delete() }
+                cleanupGuestFiles(dir, id)
                 return rc to out
             }
             if (!holderAlive()) return -1 to "holder exited"
             try { Thread.sleep(120) } catch (_: InterruptedException) { return -1 to "interrupted" }
         }
-        runCatching { cmd.delete() }
-        runCatching { outFile.delete() }
+        cleanupGuestFiles(dir, id)
         return -2 to ""
     }
 
+    /** Removes every file a queued guest command can leave behind (cmd, output, rc and their .tmp forms). */
+    private fun cleanupGuestFiles(dir: File, id: String) {
+        for (suffix in listOf(".cmd", ".cmd.tmp", ".out", ".out.tmp", ".rc", ".rc.tmp")) {
+            runCatching { File(dir, id + suffix).delete() }
+        }
+    }
+
+    /** Content fingerprint for "does the guest already have this file?" (size first, then CRC32). */
+    private fun checksum(f: File): Long = runCatching {
+        val c = java.util.zip.CRC32()
+        f.inputStream().use { inp ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = inp.read(buf)
+                if (n < 0) break
+                c.update(buf, 0, n)
+            }
+        }
+        c.value
+    }.getOrDefault(-1L)
+
+    private fun sameFile(a: File, b: File): Boolean =
+        a.isFile && b.isFile && a.length() == b.length() && checksum(a) == checksum(b)
+
+    /**
+     * Installs [asset] at [guestPath] only when the guest copy differs, writing a temp file and renaming it
+     * over the old one. Rewriting every script on every swap raced with the holder executing them and could
+     * hit "Text file busy" on a running binary; an unchanged file is left alone.
+     */
     private fun copyAsset(asset: String, guestPath: String, exec: Boolean): Boolean = runCatching {
         val f = Graph.paths.host(guestPath)
-        f.parentFile?.mkdirs()
-        Graph.app.assets.open(asset).use { inp -> f.outputStream().use { out -> inp.copyTo(out) } }
+        val dir = f.parentFile ?: return@runCatching false
+        dir.mkdirs()
+        val tmp = File(dir, f.name + ".new")
+        tmp.delete()
+        Graph.app.assets.open(asset).use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
+        tmp.setExecutable(exec, false)
+        if (sameFile(f, tmp)) {
+            tmp.delete()
+            f.setExecutable(exec, false)
+            return@runCatching true
+        }
+        if (!tmp.renameTo(f)) {
+            f.delete()
+            if (!tmp.renameTo(f)) { tmp.delete(); return@runCatching false }
+        }
         f.setExecutable(exec, false)
         true
     }.getOrElse { addLog("asset $asset: ${it.message}"); false }
@@ -1017,8 +1107,20 @@ object Egress {
         if (!src.isFile) { addLog("missing $nativeName in the apk"); return false }
         return runCatching {
             val dst = Graph.paths.host(guestPath)
-            dst.parentFile?.mkdirs()
-            if (!dst.isFile || dst.length() != src.length()) src.copyTo(dst, overwrite = true)
+            val dir = dst.parentFile ?: return@runCatching false
+            dir.mkdirs()
+            if (sameFile(src, dst)) {
+                dst.setExecutable(true, false)
+                return@runCatching true
+            }
+            val tmp = File(dir, dst.name + ".new")
+            tmp.delete()
+            src.copyTo(tmp, overwrite = true)
+            tmp.setExecutable(true, false)
+            if (!tmp.renameTo(dst)) {
+                dst.delete()
+                if (!tmp.renameTo(dst)) { tmp.delete(); return@runCatching false }
+            }
             dst.setExecutable(true, false)
             true
         }.getOrElse { addLog("native $nativeName: ${it.message}"); false }
@@ -1028,6 +1130,10 @@ object Egress {
         return runCatching {
             val f = Graph.paths.host(guestPath)
             f.parentFile?.mkdirs()
+            if (f.isFile && runCatching { f.readText() == text }.getOrDefault(false)) {
+                f.setExecutable(exec, false)
+                return@runCatching true
+            }
             val tmp = File(f.parentFile, f.name + ".tmp")
             tmp.writeText(text)
             tmp.setExecutable(exec, false)
@@ -1083,7 +1189,7 @@ object Egress {
             }
             appendLine("if [ \"\$need\" = 1 ]; then")
             appendLine("  apt-get update >/dev/null 2>&1 || true")
-            appendLine("  apt-get install -y --no-install-recommends curl ca-certificates" + if (needTor) " tor privoxy" else "" + " 2>&1 | tail -n 15")
+            appendLine("  apt-get install -y --no-install-recommends curl ca-certificates" + (if (needTor) " tor privoxy" else "") + " 2>&1 | tail -n 15")
             appendLine("fi")
             appendLine("command -v curl >/dev/null 2>&1 || exit 1")
             if (needTor) {
@@ -1104,12 +1210,26 @@ object Egress {
     }
 
     private fun setRoute(t: Trace, backend: String) {
+        val before = _state.value.ip
         _state.update {
             it.copy(
                 ip = t.ip,
                 warp = if (t.warp == "on" || t.warp == "plus") t.warp else "",
                 loc = t.loc, backend = backend, message = "",
             )
+        }
+        // OpenCode (Bun) keeps HTTP connections alive; a connection left open would keep using the old
+        // exit IP and hit its limit again. Close the main route's upstream sockets so the next request
+        // (and the next pooled connection) goes out through the exit that was just verified.
+        if (t.ip.isNotBlank() && t.ip != before) cutTunnels(0)
+    }
+
+    /** Closes the proxy front's open upstream sockets for [lane], dropping connections pinned to the old exit. */
+    private fun cutTunnels(lane: Int) {
+        val set = tunnels.getOrNull(lane) ?: return
+        for (s in set) {
+            set.remove(s)
+            runCatching { s.close() }
         }
     }
 

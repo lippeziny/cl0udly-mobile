@@ -2596,3 +2596,18 @@ With Shizuku on, let it run commands and use the screen without a question each 
 Four new mini games	四个新小游戏
 Rain catch, Cloud snake, Flying cloud and Four in a row, in Mini game	接雨滴、云朵贪吃蛇、飞翔的云和四子棋，都在“小游戏”里
 A message sent again no longer shows twice, a silent free model is swapped after 45 seconds, and long text no longer pushes the buttons out of a window	重新发送的消息不再重复显示，没有回应的免费模型会在 45 秒后更换，长文本也不再把按钮挤出窗口
+Switching the IP — the agent didn't answer	正在更换 IP — 代理没有回复
+The server is coming back — the agent didn't answer	服务器正在恢复 — 代理没有回复
+The new IP didn't come up	新 IP 没有起来
+The IP changed — the reply didn't go through	IP 已更换 — 回复没有发出去
+The message is kept. It is sent again as soon as the new exit answers; the server stays up.	消息已保留。新的出口回应后会自动重发；服务器保持在线。
+The OpenCode server is restarting and the exit route did not answer. The message is kept.	OpenCode 服务器正在重启，出口路由没有响应。消息已保留。
+The exit route stopped before a new IP answered. 	出口路由在新的 IP 回应前停止了。
+Try again to bring it back.	再试一次把它恢复。
+The OpenCode server is restarting. The message is kept; it goes out when the server is back.	OpenCode 服务器正在重启。消息已保留，服务器回来后就会发送。
+The reply went out while the IP was changing and did not come back. Try again to send it on the new exit.	回复在 IP 更换期间发出后没有回来。再试一次，从新出口重新发送。
+Waiting for the new exit…	正在等待新出口…
+Waiting for the server…	正在等待服务器…
+Send when ready	就绪后发送
+Get a new IP and send	换新 IP 并发送
+reporting…	正在报告…

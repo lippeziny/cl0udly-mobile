@@ -2596,3 +2596,18 @@ With Shizuku on, let it run commands and use the screen without a question each 
 Four new mini games	Четыре новые мини-игры
 Rain catch, Cloud snake, Flying cloud and Four in a row, in Mini game	«Лови дождь», «Облачная змейка», «Летающее облако» и «Четыре в ряд», в разделе «Мини-игры»
 A message sent again no longer shows twice, a silent free model is swapped after 45 seconds, and long text no longer pushes the buttons out of a window	Повторно отправленное сообщение больше не двоится, молчащая бесплатная модель меняется через 45 секунд, а длинный текст не выталкивает кнопки из окна
+Switching the IP — the agent didn't answer	Меняю IP — агент не ответил
+The server is coming back — the agent didn't answer	Сервер возвращается — агент не ответил
+The new IP didn't come up	Новый IP не поднялся
+The IP changed — the reply didn't go through	IP сменился — ответ не прошёл
+The message is kept. It is sent again as soon as the new exit answers; the server stays up.	Сообщение сохранено. Оно отправится снова, как только новый выход ответит; сервер не выключается.
+The OpenCode server is restarting and the exit route did not answer. The message is kept.	Сервер OpenCode перезапускается, а выходной маршрут не ответил. Сообщение сохранено.
+The exit route stopped before a new IP answered. 	Выходной маршрут остановился до того, как ответил новый IP. 
+Try again to bring it back.	Попробуйте ещё раз, чтобы поднять его.
+The OpenCode server is restarting. The message is kept; it goes out when the server is back.	Сервер OpenCode перезапускается. Сообщение сохранено; оно уйдёт, когда сервер вернётся.
+The reply went out while the IP was changing and did not come back. Try again to send it on the new exit.	Ответ ушёл во время смены IP и не вернулся. Попробуйте ещё раз, чтобы отправить его через новый выход.
+Waiting for the new exit…	Ждём новый выход…
+Waiting for the server…	Ждём сервер…
+Send when ready	Отправить, когда готово
+Get a new IP and send	Получить новый IP и отправить
+reporting…	отправляю отчёт…

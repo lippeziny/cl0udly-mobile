@@ -406,6 +406,17 @@ private fun InfoLine(icon: ImageVector, text: String) {
     }
 }
 
+/** Connection-shaped errors: the kind a route swap or a server restart produces. */
+private fun routeTrouble(message: String): Boolean {
+    val m = message.lowercase()
+    return listOf(
+        "fetch failed", "failed to fetch", "econnrefused", "econnreset", "etimedout", "eai_again", "enotfound",
+        "unable to connect", "connection refused", "connection closed", "connection reset", "broken pipe",
+        "socket", "timed out", "timeout", "network", "bad gateway", "502", "503", "504", "gateway timeout",
+        "server didn't answer", "didn't answer", "terminated", "proxy",
+    ).any { m.contains(it) }
+}
+
 /** What went wrong in plain words, and what to do about it. */
 private class Trouble(val title: String, val hint: String, val retry: Boolean = true, val model: Boolean = true, val signIn: Boolean = false, val compact: Boolean = false, val quiet: Boolean = false, val hide: Boolean = false, val fix: Boolean = false)
 
@@ -456,6 +467,18 @@ private fun ErrorCard(name: String?, message: String, sessionId: String, provide
         val text = userText(last)
         if (text.isNotBlank()) Graph.scope.launch { runCatching { Graph.chats.edit(ctx, sessionId, last, text, emptyList()) }.onFailure { Graph.chats.toasts.tryEmit(it.message ?: "Couldn't send again") } }
     }
+    // A connection error while the exit IP (or the server) is being swapped: its own card, not a red error.
+    val eg by app.ocmobile.runtime.Egress.state.collectAsState()
+    val rt by Graph.runtime.state.collectAsState()
+    val swapFail = remember(message) {
+        val now = System.currentTimeMillis()
+        val switching = eg.busy || eg.phase == "rotating" || eg.phase == "starting" || eg.phase == "verifying"
+        val serverDown = rt is app.ocmobile.runtime.RuntimeState.Starting || rt is app.ocmobile.runtime.RuntimeState.Crashed || rt is app.ocmobile.runtime.RuntimeState.Stopped
+        val failedSwap = eg.phase == "error" && now - eg.endedAt in 0..180_000
+        val justSwapped = eg.endedAt > 0 && now - eg.endedAt in 0..120_000
+        routeTrouble(message) && (eg.preset != "off" || serverDown) && (switching || serverDown || failedSwap || justSwapped)
+    }
+    if (swapFail) { SwapCard(message, sessionId, eg, rt, { again() }); return }
     // stopped by hand: no card, a quiet line like in Claude, with the way back one tap away
     if (t.quiet) {
         Row(Modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1053,12 +1076,16 @@ private fun LimitCard(message: String, sessionId: String, why: app.ocmobile.data
         app.ocmobile.ui.components.Tone.Wait, details = message,
         actions = {
             if (Graph.prefs.egressPreset != "off") app.ocmobile.ui.components.NoticeButton("New IP and try again", {
+                if (app.ocmobile.runtime.Egress.state.value.busy) return@NoticeButton
                 val last = Graph.chats.chat(sessionId).messages.lastOrNull { it.info.isUser }
                 val text = last?.parts?.filter { it.type == "text" && it.raw["synthetic"]?.toString() != "true" }?.joinToString("\n") { it.text }.orEmpty()
                 Graph.scope.launch {
-                    val ok = runCatching { app.ocmobile.runtime.Egress.rotate() }.getOrDefault(false)
+                    val ok = runCatching { app.ocmobile.runtime.Egress.rotate(sessionId) }.getOrDefault(false)
                     if (ok && text.isNotBlank()) runCatching { Graph.chats.send(ctx, sessionId, text, emptyList()) }
                         .onFailure { Graph.chats.toasts.tryEmit(it.message ?: "Could not send again") }
+                    if (!ok) Graph.chats.toasts.tryEmit(
+                        app.ocmobile.runtime.Egress.state.value.message.ifBlank { "The new IP didn't come up" }
+                    )
                 }
             }, primary = next == null)
             if (next != null) app.ocmobile.ui.components.NoticeButton("Go on with ${next.third}", {
@@ -1073,6 +1100,66 @@ private fun LimitCard(message: String, sessionId: String, why: app.ocmobile.data
     )
 }
 
+
+/**
+ * A reply that did not go through while the IP was being swapped (or the server was restarting): the
+ * same kind of card as the limit card, live while the rotation runs, with a way to send the message again.
+ */
+@Composable
+private fun SwapCard(message: String, sessionId: String, eg: app.ocmobile.runtime.Egress.State, rt: app.ocmobile.runtime.RuntimeState, again: () -> Unit) {
+    val switching = eg.busy || eg.phase == "rotating" || eg.phase == "starting" || eg.phase == "verifying"
+    val failed = eg.phase == "error" && !switching
+    val serverDown = rt is app.ocmobile.runtime.RuntimeState.Starting || rt is app.ocmobile.runtime.RuntimeState.Crashed || rt is app.ocmobile.runtime.RuntimeState.Stopped
+    val title = when {
+        switching -> "Switching the IP — the agent didn't answer"
+        failed && serverDown -> "The server is coming back — the agent didn't answer"
+        failed -> "The new IP didn't come up"
+        serverDown -> "The server is coming back — the agent didn't answer"
+        else -> "The IP changed — the reply didn't go through"
+    }
+    val body = when {
+        switching && eg.attempt > 0 && eg.maxAttempts > 0 ->
+            "The message is kept. Trying exit ${eg.attempt} of ${eg.maxAttempts}; it is sent again as soon as the new exit answers."
+        switching -> "The message is kept. It is sent again as soon as the new exit answers; the server stays up."
+        failed && serverDown -> "The OpenCode server is restarting and the exit route did not answer. The message is kept."
+        failed -> "The exit route stopped before a new IP answered. " + eg.message.ifBlank { "Try again to bring it back." }
+        serverDown -> "The OpenCode server is restarting. The message is kept; it goes out when the server is back."
+        else -> "The reply went out while the IP was changing and did not come back. Try again to send it on the new exit."
+    }
+    fun sendWhenReady() {
+        Graph.scope.launch {
+            val deadline = System.currentTimeMillis() + 240_000
+            while (System.currentTimeMillis() < deadline) {
+                val e = app.ocmobile.runtime.Egress.state.value
+                val r = Graph.runtime.state.value
+                val routeOk = e.preset == "off" || (!e.busy && e.phase == "ready")
+                if (routeOk && r is app.ocmobile.runtime.RuntimeState.Running) break
+                kotlinx.coroutines.delay(700)
+            }
+            again()
+        }
+    }
+    fun newIpAndSend() {
+        Graph.scope.launch {
+            val ok = runCatching { app.ocmobile.runtime.Egress.rotate(sessionId) }.getOrDefault(false)
+            if (ok) again() else Graph.chats.toasts.tryEmit(app.ocmobile.runtime.Egress.state.value.message.ifBlank { "The new IP didn't come up" })
+        }
+    }
+    val metaLine: (@androidx.compose.runtime.Composable () -> Unit)? =
+        if (switching) ({ app.ocmobile.ui.components.NoticeMeta(if (eg.attempt > 0 && eg.maxAttempts > 0) "Trying exit ${eg.attempt}/${eg.maxAttempts}…" else "Waiting for the new exit…") })
+        else if (serverDown) ({ app.ocmobile.ui.components.NoticeMeta("Waiting for the server…") })
+        else null
+    app.ocmobile.ui.components.Notice(
+        if (failed) Ic.Warning else Ic.Refresh, title, body,
+        if (failed) app.ocmobile.ui.components.Tone.Bad else app.ocmobile.ui.components.Tone.Wait,
+        details = message, meta = metaLine,
+        actions = {
+            if (switching || serverDown) app.ocmobile.ui.components.NoticeButton("Send when ready", { sendWhenReady() }, primary = true)
+            else app.ocmobile.ui.components.NoticeButton("Try again", { again() }, primary = !failed)
+            if (failed) app.ocmobile.ui.components.NoticeButton("Get a new IP and send", { newIpAndSend() }, primary = true)
+        },
+    )
+}
 
 /**
  * "Remember this?": the agent heard something lasting about the user and offers it with the

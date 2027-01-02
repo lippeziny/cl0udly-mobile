@@ -2596,3 +2596,18 @@ With Shizuku on, let it run commands and use the screen without a question each 
 Four new mini games	Empat mini game baru
 Rain catch, Cloud snake, Flying cloud and Four in a row, in Mini game	Tangkap hujan, ular awan, awan terbang, dan empat sebaris, di Permainan mini
 A message sent again no longer shows twice, a silent free model is swapped after 45 seconds, and long text no longer pushes the buttons out of a window	Pesan yang dikirim ulang tidak lagi muncul dua kali, model gratis yang diam diganti setelah 45 detik, dan teks panjang tidak lagi mendorong tombol keluar dari jendela
+Switching the IP — the agent didn't answer	Mengganti IP — agen tidak menjawab
+The server is coming back — the agent didn't answer	Server sedang kembali — agen tidak menjawab
+The new IP didn't come up	IP baru tidak muncul
+The IP changed — the reply didn't go through	IP berubah — balasan tidak terkirim
+The message is kept. It is sent again as soon as the new exit answers; the server stays up.	Pesan disimpan. Pesan dikirim ulang begitu jalan keluar baru menjawab; server tetap hidup.
+The OpenCode server is restarting and the exit route did not answer. The message is kept.	Server OpenCode sedang dimulai ulang dan rute keluar tidak menjawab. Pesan disimpan.
+The exit route stopped before a new IP answered. 	Rute keluar berhenti sebelum IP baru menjawab. 
+Try again to bring it back.	Coba lagi untuk menyalakannya kembali.
+The OpenCode server is restarting. The message is kept; it goes out when the server is back.	Server OpenCode sedang dimulai ulang. Pesan disimpan; dikirim saat server kembali.
+The reply went out while the IP was changing and did not come back. Try again to send it on the new exit.	Balasan dikirim saat IP berganti dan tidak kembali. Coba lagi untuk mengirimnya lewat jalan keluar baru.
+Waiting for the new exit…	Menunggu jalan keluar baru…
+Waiting for the server…	Menunggu server…
+Send when ready	Kirim saat siap
+Get a new IP and send	Ambil IP baru dan kirim
+reporting…	melaporkan…

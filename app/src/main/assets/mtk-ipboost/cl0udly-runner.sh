@@ -5,6 +5,9 @@ export HOME=/root
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 D=/tmp/cl0udly-egress
 mkdir -p "$D"
+# A new holder starts clean: commands queued by a previous holder that died (e.g. the app was killed
+# mid-swap) must not run now, out of order, and override the route we are about to bring up.
+rm -f "$D"/*.cmd "$D"/*.cmd.tmp "$D"/*.out "$D"/*.out.tmp "$D"/*.rc "$D"/*.rc.tmp 2>/dev/null
 cd /root || exit 1
 while true; do
   shopt -s nullglob

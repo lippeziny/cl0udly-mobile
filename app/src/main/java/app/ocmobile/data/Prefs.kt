@@ -439,10 +439,11 @@ class Prefs(ctx: Context) {
     var memorySyncLedger by str("memory_sync_ledger", "")
     /** This phone's codename among paired phones (empty: use the phone name). */
     var deviceCodename by str("device_codename", "")
-    /** Report crashes and WARP failures to GitHub automatically, with a model-written cause and fix. */
+    /** Report crashes and WARP failures to GitHub automatically (one issue per distinct failure, throttled). */
     var logAutoIssue by bool("log_auto_issue", true)
     var logIssueRepo by str("log_issue_repo", "lippeziny/cl0udly-mobile")
     var logIssueToken by str("log_issue_token", "")
     var logLastFingerprint by str("log_last_fingerprint", "")
     var logLastIssueUrl by str("log_last_issue_url", "")
+    var logLastAutoAt by lng("log_last_auto_at", 0L)
 }

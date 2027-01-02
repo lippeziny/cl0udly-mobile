@@ -223,3 +223,6 @@ Widgets in the pack: (\d+)	Widgets no pacote: $1
 (.+) isn't available in your country, switched to (.+)	$1 não está disponível no seu país: mudei para $2
 (\d+) players	$1 músicos
 (\d+) of (\d+) done	$1 de $2 prontos
+The message is kept\. Trying exit (.+) of (.+); it is sent again as soon as the new exit answers\.	A mensagem foi guardada. Tentando a saída $1 de $2; ela é reenviada assim que a nova saída responder.
+Trying exit (.+)/(.+)…	Tentando saída $1/$2…
+Reported automatically: (.+)	Relatado automaticamente: $1

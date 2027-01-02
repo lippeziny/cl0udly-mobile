@@ -105,7 +105,7 @@ fun EgressScreen(nav: Nav) {
                 )
             }
             Txt(
-                "Beta: both extra-exit options above can delay or fail sends while a WARP lane starts; leave them off if chats get stuck.\n\nThe server restarts when the route changes. WARP needs no account or root; its peer is registered once. A free proxy is tested for a live exit; Tor is installed in Ubuntu the first time.",
+                "Beta: both extra-exit options above can delay or fail sends while a WARP lane starts; leave them off if chats get stuck.\n\nChanging the IP keeps the server running: only the connections through the old exit are reopened. Turning the route on or off restarts the server. WARP needs no account or root; its peer is registered once. A free proxy is tested for a live exit; Tor is installed in Ubuntu the first time.",
                 Modifier.padding(horizontal = 20.dp, vertical = 8.dp), size = 13.sp, color = c.textDim, lineHeight = 18.sp,
             )
             SectionLabel("Now")

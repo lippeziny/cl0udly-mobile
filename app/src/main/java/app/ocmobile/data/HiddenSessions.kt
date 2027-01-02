@@ -22,6 +22,8 @@ object HiddenSessions {
         if (id in ids) return true
         // the IP check the egress rotation runs before a new exit is accepted
         if (info.str("directory") == "/root/.egress" && info.str("title") == "IP check") { ids += id; return true } // i18n-ignore
+        // the temporary chat the log doctor asks its question in
+        if (info.str("directory") == BugReport.CHAT_DIR && info.str("title") == "Log report") { ids += id; return true } // i18n-ignore
         if (info.str("directory") != dir || info.str("title") !in titles) return false
         ids += id
         return true
