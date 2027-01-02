@@ -225,3 +225,4 @@ Widgets in the pack: (\d+)	套装中的小组件：$1
 The message is kept\. Trying exit (.+) of (.+); it is sent again as soon as the new exit answers\.	消息已保留。正在尝试出口 $1/$2；新的出口回应后会自动重发。
 Trying exit (.+)/(.+)…	正在尝试出口 $1/$2…
 Reported automatically: (.+)	已自动报告：$1
+Download, (\d+) MB	下载，$1 MB

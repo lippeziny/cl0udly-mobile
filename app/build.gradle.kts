@@ -19,6 +19,7 @@ android {
         // and with targetSdk >= 29 Android forbids exec from app_data_file (same as Termux).
         // The APK is distributed as a file, not through Play.
         targetSdk = 28
+
         // above the old hand-picked codes (24 and lower) and rising with the version: 0.0.6 -> 100006
         versionCode = 100_000 + versionBits.getOrElse(0) { 0 } * 10_000 + versionBits.getOrElse(1) { 0 } * 100 + versionBits.getOrElse(2) { 0 }
         versionName = appVersion

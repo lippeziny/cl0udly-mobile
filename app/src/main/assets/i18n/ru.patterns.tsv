@@ -223,3 +223,4 @@ Widgets in the pack: (\d+)	Виджетов в паке: $1
 The message is kept\. Trying exit (.+) of (.+); it is sent again as soon as the new exit answers\.	Сообщение сохранено. Пробуем выход $1 из $2; оно отправится снова, как только новый выход ответит.
 Trying exit (.+)/(.+)…	Пробуем выход $1/$2…
 Reported automatically: (.+)	Автоматически отправлено: $1
+Download, (\d+) MB	Скачать, $1 МБ

@@ -223,3 +223,4 @@ Widgets in the pack: (\d+)	Widget dalam paket: $1
 The message is kept\. Trying exit (.+) of (.+); it is sent again as soon as the new exit answers\.	Pesan disimpan. Mencoba jalan keluar $1 dari $2; dikirim ulang begitu jalan keluar baru menjawab.
 Trying exit (.+)/(.+)…	Mencoba jalan keluar $1/$2…
 Reported automatically: (.+)	Dilaporkan otomatis: $1
+Download, (\d+) MB	Unduh, $1 MB
